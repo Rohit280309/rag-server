@@ -24,6 +24,13 @@ enum DocumentStatus {
   FAILED
 }
 
+enum DocumentEmbeddingStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
 model User {
   id          String   @id @default(uuid())
 
@@ -41,21 +48,38 @@ model User {
 }
 
 model Document {
-  id          String                @id @default(uuid())  
-  tenantId    String
-  fileName    String
-  fileHash    String?
-  mimeType    String
-  fileSize    BigInt
-  s3Bucket    String
-  s3Key       String
-  status      DocumentStatus        @default(PENDING)
-  createdAt   DateTime              @default(now())
-  updatedAt   DateTime              @updatedAt
-  deletedAt   DateTime?
+  id                String                @id @default(uuid())  
+  tenantId          String
+  fileName          String
+  fileHash          String?
+  mimeType          String
+  fileSize          BigInt
+  s3Bucket          String
+  s3Key             String
+  status            DocumentStatus        @default(PENDING)
+  embeddingStatus   DocumentEmbeddingStatus @default(PENDING)
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  deletedAt         DateTime?
 
+  chunks      DocumentChunk[]
 
   @@index([tenantId])
   @@index([tenantId, status])
   @@unique([tenantId, fileHash])
+}
+
+model DocumentChunk {
+  id                  String   @id @default(uuid())
+  documentId          String
+  chunkIndex          Int
+  content             String
+  embeddingStatus     DocumentEmbeddingStatus @default(PENDING)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, chunkIndex])
+  @@index([documentId])
 }

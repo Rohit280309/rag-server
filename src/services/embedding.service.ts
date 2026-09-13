@@ -1,0 +1,188 @@
+import prisma from "../config/db.js";
+import { geminiClient } from "../config/gemini.js";
+import { logger } from "../config/logger.js";
+import { saveEmbeddings } from "./vector.service.js";
+
+const EMBEDDING_MODEL = "gemini-embedding-001";
+const EMBEDDING_DIMENSION = 768;
+const EMBEDDING_BATCH_SIZE = 50;
+
+export interface EmbeddingInput {
+    text: string;
+}
+
+export const generateEmbeddings = async (
+    inputs: EmbeddingInput[]
+): Promise<number[][]> => {
+    if (inputs.length === 0) {
+        return [];
+    }
+
+    const response = await geminiClient.models.embedContent({
+        model: EMBEDDING_MODEL,
+        contents: inputs.map((input) => ({
+            parts: [{ text: input.text }],
+        })),
+        config: {
+            outputDimensionality: EMBEDDING_DIMENSION,
+            taskType: "RETRIEVAL_DOCUMENT",
+        },
+    });
+
+    const embeddings = response.embeddings?.map(
+        (embedding) => embedding.values ?? []
+    );
+
+    if (!embeddings || embeddings.length !== inputs.length) {
+        throw new Error(
+            `Embedding count mismatch. Expected ${inputs.length}, received ${embeddings?.length ?? 0}`
+        );
+    }
+
+    for (const [index, embedding] of embeddings.entries()) {
+        if (embedding.length !== EMBEDDING_DIMENSION) {
+            throw new Error(
+                `Invalid embedding dimension at index ${index}. ` +
+                `Expected ${EMBEDDING_DIMENSION}, received ${embedding.length}`
+            );
+        }
+    }
+
+    return embeddings;
+};
+
+/**
+ * Processes embeddings for only PENDING chunks of a document in batches,
+ * saves vectors into pgvector, and transitions document status to READY.
+ */
+export const processDocumentEmbeddings = async (
+    documentId: string
+): Promise<{ totalChunks: number; embeddedChunks: number }> => {
+    // 1. Mark document embeddingStatus as PROCESSING
+    await prisma.document.update({
+        where: { id: documentId },
+        data: {
+            status: "EMBEDDING",
+            embeddingStatus: "PROCESSING",
+        },
+    });
+
+    let embeddedCount = 0;
+
+    try {
+        while (true) {
+            // 2. Query ONLY PENDING chunks for this document
+            const pendingChunks = await prisma.documentChunk.findMany({
+                where: {
+                    documentId,
+                    embeddingStatus: "PENDING",
+                },
+                orderBy: {
+                    chunkIndex: "asc",
+                },
+                take: EMBEDDING_BATCH_SIZE,
+            });
+
+            if (pendingChunks.length === 0) {
+                break;
+            }
+
+            logger.info(
+                `🧠 Generating embeddings for ${pendingChunks.length} chunks (starting from chunk #${pendingChunks[0]?.chunkIndex}) for doc ${documentId}`
+            );
+
+            // 3. Mark the batch as PROCESSING in DB
+            await prisma.documentChunk.updateMany({
+                where: {
+                    id: { in: pendingChunks.map((c) => c.id) },
+                },
+                data: {
+                    embeddingStatus: "PROCESSING",
+                },
+            });
+
+            try {
+                // 4. Gemini batch embedding
+                const embeddings = await generateEmbeddings(
+                    pendingChunks.map((chunk) => ({ text: chunk.content }))
+                );
+
+                // 5. Save to pgvector & mark COMPLETED
+                await saveEmbeddings(
+                    pendingChunks.map((chunk, index) => ({
+                        chunkId: chunk.id,
+                        embedding: embeddings[index]!,
+                    }))
+                );
+
+                embeddedCount += pendingChunks.length;
+            } catch (batchError) {
+                // Mark current batch as FAILED
+                await prisma.documentChunk.updateMany({
+                    where: {
+                        id: { in: pendingChunks.map((c) => c.id) },
+                    },
+                    data: {
+                        embeddingStatus: "FAILED",
+                    },
+                });
+                throw batchError;
+            }
+        }
+
+        // 6. Check if any chunk failed
+        const failedCount = await prisma.documentChunk.count({
+            where: {
+                documentId,
+                embeddingStatus: "FAILED",
+            },
+        });
+
+        if (failedCount > 0) {
+            await prisma.document.update({
+                where: { id: documentId },
+                data: {
+                    status: "FAILED",
+                    embeddingStatus: "FAILED",
+                },
+            });
+            throw new Error(
+                `Document ${documentId} finished with ${failedCount} failed chunks`
+            );
+        }
+
+        const totalChunks = await prisma.documentChunk.count({
+            where: { documentId },
+        });
+
+        // 7. Transition document status to READY and embeddingStatus to COMPLETED
+        await prisma.document.update({
+            where: { id: documentId },
+            data: {
+                status: "READY",
+                embeddingStatus: "COMPLETED",
+            },
+        });
+
+        logger.info(
+            `🎉 Document ${documentId} is READY! (${totalChunks} chunks embedded in pgvector)`
+        );
+
+        return {
+            totalChunks,
+            embeddedChunks: embeddedCount,
+        };
+    } catch (error) {
+        logger.error(`Failed to process embeddings for document ${documentId}:`, error);
+
+        await prisma.document.update({
+            where: { id: documentId },
+            data: {
+                status: "FAILED",
+                embeddingStatus: "FAILED",
+            },
+        });
+
+        throw error;
+    }
+};
