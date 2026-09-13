@@ -3,6 +3,7 @@ import authRoutes from "./modules/auth/auth.routes.js";
 import { errorMiddleware } from "./middleware/error.middleware.js";
 import { apiLimiter } from "./middleware/rateLimit.middleware.js";
 import cors from "cors";
+import documentRoutes from "./modules/document/document.routes.js";
 
 const app = express();
 
@@ -11,6 +12,7 @@ app.use(express.json());
 app.use(apiLimiter);
 
 app.use("/api/auth", authRoutes);
+app.use("/api/document", documentRoutes)
 
 app.use(errorMiddleware);
 

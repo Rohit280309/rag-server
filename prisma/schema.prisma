@@ -14,6 +14,16 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+enum DocumentStatus {
+  PENDING
+  UPLOADING
+  UPLOADED
+  PROCESSING
+  EMBEDDING
+  READY
+  FAILED
+}
+
 model User {
   id          String   @id @default(uuid())
 
@@ -28,4 +38,24 @@ model User {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   deletedAt   DateTime?
+}
+
+model Document {
+  id          String                @id @default(uuid())  
+  tenantId    String
+  fileName    String
+  fileHash    String?
+  mimeType    String
+  fileSize    BigInt
+  s3Bucket    String
+  s3Key       String
+  status      DocumentStatus        @default(PENDING)
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+  deletedAt   DateTime?
+
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@unique([tenantId, fileHash])
 }
