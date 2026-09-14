@@ -8,6 +8,7 @@ import {
     detachDocumentService,
     deleteChatService,
     chatAnswerService,
+    chatAnswerStreamService,
 } from "./chat.service.js";
 import { ApiResponse } from "../../utils/apiResponse.js";
 
@@ -67,3 +68,33 @@ export const chatAnswerController = asyncHandler(
         res.status(200).json(new ApiResponse(true, "Answer generated successfully", result));
     }
 );
+
+export const chatAnswerStreamController = async (req: Request, res: Response) => {
+    const { question, chatId, documentId } = req.body;
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    try {
+        await chatAnswerStreamService(
+            question,
+            req.user,
+            chatId,
+            documentId,
+            (chunkText) => {
+                res.write(`data: ${JSON.stringify({ type: "chunk", text: chunkText })}\n\n`);
+            },
+            (meta) => {
+                res.write(`data: ${JSON.stringify({ type: "meta", ...meta })}\n\n`);
+            }
+        );
+        res.write(`data: ${JSON.stringify({ type: "done" })}\n\n`);
+        res.end();
+    } catch (err: any) {
+        res.write(`data: ${JSON.stringify({ type: "error", message: err?.message || "Generation error" })}\n\n`);
+        res.end();
+    }
+};

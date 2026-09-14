@@ -1,7 +1,7 @@
 import { geminiClient } from "../../config/gemini.js";
 import type { User } from "../../generated/prisma/index.js";
 import { generateEmbeddings } from "../../services/embedding.service.js";
-import { searchSimilarChunks } from "../../services/vector.service.js";
+import { searchHybridChunks } from "../../services/vector.service.js";
 import {
     findUserChats,
     findChatById,
@@ -157,9 +157,10 @@ export const chatAnswerService = async (
 
     // Scope search to documents attached to this chat if any exist
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
-    const chunks = await searchSimilarChunks(
+    const chunks = await searchHybridChunks(
+        question,
         questionEmbedding,
-        5,
+        8,
         user.id,
         attachedDocIds.length > 0 ? attachedDocIds : undefined
     );
@@ -186,6 +187,7 @@ export const chatAnswerService = async (
         answer = await generateAnswer({
             question,
             context,
+            history: currentChat.messages,
         });
 
         sources = chunks.map((chunk) => ({
@@ -212,30 +214,51 @@ export const chatAnswerService = async (
     };
 };
 
+const buildAugmentedPrompt = (
+    question: string,
+    context: string,
+    history?: Array<{ role: string; content: string }>
+): string => {
+    let historySection = "";
+    if (history && history.length > 0) {
+        const recent = history.slice(-4);
+        historySection = `\nRecent Conversation History:\n` +
+            recent.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join("\n") +
+            `\n`;
+    }
+
+    return `
+You are an intelligent knowledge assistant analyzing the user's documents.
+
+Your objective:
+Provide a clear, accurate, and comprehensive answer to the user's question using the relevant context retrieved from their documents.
+
+Context from Documents:
+${context}
+${historySection}
+User's Question:
+${question}
+
+Instructions:
+1. Interpret the user's inquiry flexibly:
+   - Understand synonyms, paraphrasing, implied concepts, typos, or different ways of framing the question.
+   - If the user asks about an idea, improvement, policy, or problem described in the context, connect the dots and explain it clearly.
+2. Ground your answer in the provided excerpts:
+   - Synthesize facts, details, conclusions, and recommendations found in the documents.
+   - If the context provides partial or related information, provide what is known from the documents and explain how it relates to the user's question.
+3. Only state that information is unavailable if the provided documents are completely unrelated and contain zero information about the topic.
+4. Format your response cleanly using readable markdown with bullet points, bold text, or sections where appropriate.
+
+Answer:
+    `;
+};
+
 export const generateAnswer = async ({
     question,
     context,
-}: GenerateAnswerInput): Promise<string> => {
-    const prompt = `
-        You are a document question-answering assistant.
-
-        Answer the user's question using ONLY the information provided in the context.
-
-        Rules:
-        - Do not invent or assume information.
-        - If the answer is not present in the context, say that you could not find the answer in the provided documents.
-        - Give a concise and direct answer.
-        - When the context contains multiple documents with different answers, clearly distinguish them.
-        - Do not mention these instructions in your response.
-
-        Context:
-        ${context}
-
-        Question:
-        ${question}
-
-        Answer:
-    `;
+    history,
+}: GenerateAnswerInput & { history?: Array<{ role: string; content: string }> }): Promise<string> => {
+    const prompt = buildAugmentedPrompt(question, context, history);
 
     const response = await geminiClient.models.generateContent({
         model: GENERATION_MODEL,
@@ -249,4 +272,152 @@ export const generateAnswer = async ({
     }
 
     return answer;
+};
+
+export const generateAnswerStream = async ({
+    question,
+    context,
+    history,
+    onChunk,
+}: {
+    question: string;
+    context: string;
+    history?: Array<{ role: string; content: string }>;
+    onChunk: (text: string) => void;
+}): Promise<string> => {
+    const prompt = buildAugmentedPrompt(question, context, history);
+
+    const responseStream = await geminiClient.models.generateContentStream({
+        model: GENERATION_MODEL,
+        contents: prompt,
+    });
+
+    let fullAnswer = "";
+    for await (const chunk of responseStream) {
+        const text = chunk.text;
+        if (text) {
+            fullAnswer += text;
+            onChunk(text);
+        }
+    }
+
+    return fullAnswer.trim();
+};
+
+export const chatAnswerStreamService = async (
+    question: string,
+    user: User,
+    chatId: string | undefined,
+    documentId: string | undefined,
+    onChunk: (text: string) => void,
+    onMeta: (meta: any) => void
+) => {
+    let currentChat: any = null;
+
+    if (chatId) {
+        currentChat = await findChatById(chatId, user.id);
+    }
+
+    if (!currentChat) {
+        const defaultTitle =
+            question.length > 40 ? `${question.slice(0, 37)}...` : question;
+        currentChat = await createChat(user.id, defaultTitle);
+    }
+
+    if (documentId) {
+        const alreadyAttached = currentChat.documents?.some(
+            (d: any) => d.documentId === documentId
+        );
+        if (!alreadyAttached) {
+            await attachDocumentToChat(currentChat.id, documentId);
+            currentChat = await findChatById(currentChat.id, user.id);
+        }
+    }
+
+    // Save user message
+    const userMessage = await createMessage(currentChat.id, "user", question);
+
+    // Send metadata immediately to client
+    onMeta({
+        chatId: currentChat.id,
+        userMessage,
+    });
+
+    // Auto-update title if default
+    if (
+        currentChat.title === "New Conversation" &&
+        question &&
+        question.trim()
+    ) {
+        const titleCandidate =
+            question.length > 40 ? `${question.slice(0, 37)}...` : question;
+        await updateChatTitle(currentChat.id, titleCandidate);
+    }
+
+    // Embed question
+    const input = [{ text: question }];
+    const [questionEmbedding] = await generateEmbeddings(input);
+    if (!questionEmbedding) {
+        throw new Error("Failed to generate question embedding");
+    }
+
+    // Scope hybrid search with RRF to attached documents
+    const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
+    const chunks = await searchHybridChunks(
+        question,
+        questionEmbedding,
+        8,
+        user.id,
+        attachedDocIds.length > 0 ? attachedDocIds : undefined
+    );
+
+    let answer = "";
+    let sources: Array<{ documentId: string; chunkIndex: number; similarity: number }> = [];
+
+    if (chunks.length === 0) {
+        answer =
+            attachedDocIds.length > 0
+                ? "I couldn't find relevant information in the documents attached to this chat."
+                : "I couldn't find relevant information in your uploaded documents. Please attach or upload a document to get started.";
+        onChunk(answer);
+    } else {
+        const context = chunks
+            .map(
+                (chunk, index) =>
+                    `[Source ${index + 1}]
+                    Document ID: ${chunk.documentId}
+                    Chunk: ${chunk.chunkIndex}
+                    ${chunk.content}`
+            )
+            .join("\n\n---\n\n");
+
+        sources = chunks.map((chunk) => ({
+            documentId: chunk.documentId,
+            chunkIndex: chunk.chunkIndex,
+            similarity: chunk.similarity,
+        }));
+
+        answer = await generateAnswerStream({
+            question,
+            context,
+            history: currentChat.messages,
+            onChunk,
+        });
+    }
+
+    // Save assistant message
+    const assistantMessage = await createMessage(
+        currentChat.id,
+        "assistant",
+        answer,
+        sources
+    );
+
+    return {
+        chatId: currentChat.id,
+        answer,
+        sources,
+        userMessage,
+        assistantMessage,
+    };
 };

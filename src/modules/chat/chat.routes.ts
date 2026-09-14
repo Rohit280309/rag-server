@@ -15,6 +15,7 @@ import {
     detachDocumentController,
     deleteChatController,
     chatAnswerController,
+    chatAnswerStreamController,
 } from "./chat.controller.js";
 
 const router = Router();
@@ -29,5 +30,6 @@ router.post("/:id/documents", validate(attachDocumentValidation), attachDocument
 router.delete("/:id/documents/:documentId", detachDocumentController);
 
 router.post("/answer", authLimiter, validate(chatQuestionValidation), chatAnswerController);
+router.post("/answer-stream", authLimiter, validate(chatQuestionValidation), chatAnswerStreamController);
 
 export default router;
