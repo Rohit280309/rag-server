@@ -39,8 +39,29 @@ export const searchSimilarChunks = async (
     queryEmbedding: number[],
     limit = 5,
     tenantId: string,
+    documentIds?: string[],
 ): Promise<RetrievedChunk[]> => {
     const vector = `[${queryEmbedding.join(",")}]`;
+
+    if (documentIds && documentIds.length > 0) {
+        return prisma.$queryRaw<RetrievedChunk[]>`
+            SELECT
+                dc.id,
+                dc."documentId",
+                dc."chunkIndex",
+                dc.content,
+                1 - (dc.embedding <=> ${vector}::vector) AS similarity
+            FROM "DocumentChunk" dc
+            JOIN "Document" d
+                ON d.id = dc."documentId"
+            WHERE
+                d."tenantId" = ${tenantId}
+                AND dc."documentId" = ANY(${documentIds}::text[])
+                AND dc.embedding IS NOT NULL
+            ORDER BY dc.embedding <=> ${vector}::vector
+            LIMIT ${limit}
+        `;
+    }
 
     const results = await prisma.$queryRaw<RetrievedChunk[]>`
         SELECT

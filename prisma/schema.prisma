@@ -20,7 +20,7 @@ model User {
   updatedAt   DateTime  @updatedAt
   deletedAt   DateTime?
 
-  chats       Chat[]
+  chats Chat[]
 }
 
 model Document {
@@ -38,8 +38,8 @@ model Document {
   deletedAt       DateTime?
   embeddingStatus DocumentEmbeddingStatus @default(PENDING)
 
-  chats           ChatDocument[]
-  chunks          DocumentChunk[]
+  chats  ChatDocument[]
+  chunks DocumentChunk[]
 
   @@unique([tenantId, fileHash])
   @@index([tenantId])
@@ -63,9 +63,9 @@ model DocumentChunk {
 }
 
 model Chat {
-  id        String   @id @default(uuid())
-  userId    String
-  title     String?
+  id     String  @id @default(uuid())
+  userId String
+  title  String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -73,8 +73,22 @@ model Chat {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   documents ChatDocument[]
+  messages  Message[]
 
   @@index([userId])
+}
+
+model Message {
+  id        String   @id @default(uuid())
+  chatId    String
+  role      String
+  content   String
+  sources   Json?
+  createdAt DateTime @default(now())
+
+  chat Chat @relation(fields: [chatId], references: [id], onDelete: Cascade)
+
+  @@index([chatId])
 }
 
 model ChatDocument {

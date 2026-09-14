@@ -1,9 +1,69 @@
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import type { Request, Response } from "express";
-import { chatAnswerService } from "./chat.service.js";
+import {
+    getUserChatsService,
+    getChatDetailsService,
+    createChatService,
+    attachDocumentService,
+    detachDocumentService,
+    deleteChatService,
+    chatAnswerService,
+} from "./chat.service.js";
 import { ApiResponse } from "../../utils/apiResponse.js";
 
-export const chatAnswerController = async (req: Request, res: Response) => {
-    const result = await chatAnswerService(req.body.question, req.user);
-    res.status(200).json(new ApiResponse(true, req.body.question, result));
-};
+export const getUserChatsController = asyncHandler(
+    async (req: Request, res: Response) => {
+        const chats = await getUserChatsService(req.user.id);
+        res.status(200).json(new ApiResponse(true, "User chats retrieved successfully", chats));
+    }
+);
+
+export const getChatDetailsController = asyncHandler(
+    async (req: Request, res: Response) => {
+        const chatId = req.params.id as string;
+        const chat = await getChatDetailsService(chatId, req.user.id);
+        res.status(200).json(new ApiResponse(true, "Chat details retrieved successfully", chat));
+    }
+);
+
+export const createChatController = asyncHandler(
+    async (req: Request, res: Response) => {
+        const { title, documentId } = req.body;
+        const chat = await createChatService(req.user.id, title, documentId);
+        res.status(201).json(new ApiResponse(true, "Chat created successfully", chat));
+    }
+);
+
+export const attachDocumentController = asyncHandler(
+    async (req: Request, res: Response) => {
+        const chatId = req.params.id as string;
+        const { documentId } = req.body;
+        const result = await attachDocumentService(chatId, documentId, req.user.id);
+        res.status(200).json(new ApiResponse(true, "Document attached to chat successfully", result));
+    }
+);
+
+export const detachDocumentController = asyncHandler(
+    async (req: Request, res: Response) => {
+        const chatId = req.params.id as string;
+        const documentId = req.params.documentId as string;
+        const result = await detachDocumentService(chatId, documentId, req.user.id);
+        res.status(200).json(new ApiResponse(true, "Document detached from chat successfully", result));
+    }
+);
+
+export const deleteChatController = asyncHandler(
+    async (req: Request, res: Response) => {
+        const chatId = req.params.id as string;
+        const result = await deleteChatService(chatId, req.user.id);
+        res.status(200).json(new ApiResponse(true, "Chat deleted successfully", result));
+    }
+);
+
+export const chatAnswerController = asyncHandler(
+    async (req: Request, res: Response) => {
+        const { question, chatId, documentId } = req.body;
+        const result = await chatAnswerService(question, req.user, chatId, documentId);
+        res.status(200).json(new ApiResponse(true, "Answer generated successfully", result));
+    }
+);
