@@ -5,6 +5,14 @@ export interface VectorUpdate {
     embedding: number[];
 }
 
+export interface RetrievedChunk {
+    id: string;
+    documentId: string;
+    chunkIndex: number;
+    content: string;
+    similarity: number;
+}
+
 export const saveEmbeddings = async (
     updates: VectorUpdate[]
 ): Promise<void> => {
@@ -25,4 +33,33 @@ export const saveEmbeddings = async (
             `;
         })
     );
-};
+};
+
+export const searchSimilarChunks = async (
+    queryEmbedding: number[],
+    limit = 5,
+    tenantId: string,
+): Promise<RetrievedChunk[]> => {
+    const vector = `[${queryEmbedding.join(",")}]`;
+
+    const results = await prisma.$queryRaw<RetrievedChunk[]>`
+        SELECT
+            dc.id,
+            dc."documentId",
+            dc."chunkIndex",
+            dc.content,
+            1 - (dc.embedding <=> ${vector}::vector) AS similarity
+        FROM "DocumentChunk" dc
+        JOIN "Document" d
+            ON d.id = dc."documentId"
+        WHERE
+            d."tenantId" = ${tenantId}
+            AND dc.embedding IS NOT NULL
+        ORDER BY dc.embedding <=> ${vector}::vector
+        LIMIT ${limit}
+    `;
+
+    return results;
+};
+
+
