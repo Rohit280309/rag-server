@@ -23,6 +23,7 @@ export const SUPPORTED_EXTENSIONS = Array.from(
         ".txt",
         ".csv",
         ".pdf",
+        ".sql",
         ...getSupportedCodeExtensions(),
     ])
 );
@@ -130,6 +131,7 @@ export async function* parseDocument({
     if (
         extension === ".txt" ||
         extension === ".md" ||
+        extension === ".sql" ||
         isAstSupported(fileName) ||
         mimeType === "application/json" ||
         mimeType?.startsWith("text/")
