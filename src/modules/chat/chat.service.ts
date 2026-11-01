@@ -1,6 +1,6 @@
 import { geminiClient } from "../../config/gemini.js";
 import type { User } from "../../generated/prisma/index.js";
-import { generateEmbeddings } from "../../services/embedding.service.js";
+import { generateQueryEmbedding } from "../../services/embedding.service.js";
 import { searchHybridChunks } from "../../services/vector.service.js";
 import {
     findUserChats,
@@ -148,12 +148,8 @@ export const chatAnswerService = async (
         await updateChatTitle(currentChat.id, titleCandidate);
     }
 
-    // Embed question
-    const input = [{ text: question }];
-    const [questionEmbedding] = await generateEmbeddings(input);
-    if (!questionEmbedding) {
-        throw new Error("Failed to generate question embedding");
-    }
+    // Embed question with RETRIEVAL_QUERY taskType
+    const questionEmbedding = await generateQueryEmbedding(question);
 
     // Scope search to documents attached to this chat if any exist
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
@@ -354,12 +350,8 @@ export const chatAnswerStreamService = async (
         await updateChatTitle(currentChat.id, titleCandidate);
     }
 
-    // Embed question
-    const input = [{ text: question }];
-    const [questionEmbedding] = await generateEmbeddings(input);
-    if (!questionEmbedding) {
-        throw new Error("Failed to generate question embedding");
-    }
+    // Embed question with RETRIEVAL_QUERY taskType
+    const questionEmbedding = await generateQueryEmbedding(question);
 
     // Scope hybrid search with RRF to attached documents
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];

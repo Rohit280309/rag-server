@@ -7,15 +7,47 @@ const EMBEDDING_MODEL = "gemini-embedding-001";
 const EMBEDDING_DIMENSION = 768;
 const EMBEDDING_BATCH_SIZE = 50;
 
+export type EmbeddingTaskType =
+    | "RETRIEVAL_DOCUMENT"
+    | "RETRIEVAL_QUERY"
+    | "SEMANTIC_SIMILARITY"
+    | "CLASSIFICATION"
+    | "CLUSTERING";
+
+export interface EmbeddingOptions {
+    taskType?: EmbeddingTaskType;
+    title?: string;
+}
+
 export interface EmbeddingInput {
     text: string;
 }
 
 export const generateEmbeddings = async (
-    inputs: EmbeddingInput[]
+    inputs: EmbeddingInput[],
+    options: EmbeddingOptions | EmbeddingTaskType = "RETRIEVAL_DOCUMENT"
 ): Promise<number[][]> => {
     if (inputs.length === 0) {
         return [];
+    }
+
+    const taskType: EmbeddingTaskType =
+        typeof options === "string"
+            ? options
+            : options.taskType ?? "RETRIEVAL_DOCUMENT";
+    const title = typeof options === "object" ? options.title : undefined;
+
+    const config: {
+        outputDimensionality: number;
+        taskType: string;
+        title?: string;
+    } = {
+        outputDimensionality: EMBEDDING_DIMENSION,
+        taskType,
+    };
+
+    if (title && taskType === "RETRIEVAL_DOCUMENT") {
+        config.title = title;
     }
 
     const response = await geminiClient.models.embedContent({
@@ -23,10 +55,7 @@ export const generateEmbeddings = async (
         contents: inputs.map((input) => ({
             parts: [{ text: input.text }],
         })),
-        config: {
-            outputDimensionality: EMBEDDING_DIMENSION,
-            taskType: "RETRIEVAL_DOCUMENT",
-        },
+        config,
     });
 
     const embeddings = response.embeddings?.map(
@@ -49,6 +78,24 @@ export const generateEmbeddings = async (
     }
 
     return embeddings;
+};
+
+/**
+ * Generates an embedding for a user query using taskType = "RETRIEVAL_QUERY".
+ */
+export const generateQueryEmbedding = async (
+    query: string
+): Promise<number[]> => {
+    const [embedding] = await generateEmbeddings(
+        [{ text: query }],
+        "RETRIEVAL_QUERY"
+    );
+
+    if (!embedding) {
+        throw new Error("Failed to generate query embedding");
+    }
+
+    return embedding;
 };
 
 /**
@@ -102,9 +149,10 @@ export const processDocumentEmbeddings = async (
             });
 
             try {
-                // 4. Gemini batch embedding
+                // 4. Gemini batch embedding with RETRIEVAL_DOCUMENT taskType
                 const embeddings = await generateEmbeddings(
-                    pendingChunks.map((chunk) => ({ text: chunk.content }))
+                    pendingChunks.map((chunk) => ({ text: chunk.content })),
+                    "RETRIEVAL_DOCUMENT"
                 );
 
                 // 5. Save to pgvector & mark COMPLETED
