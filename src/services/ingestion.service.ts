@@ -2,6 +2,7 @@ import prisma from "../config/db.js";
 import { chunkTextStream } from "./chunker.service.js";
 import { parseDocument } from "./parser.service.js";
 import { processDocumentEmbeddings } from "./embedding.service.js";
+import { isAstSupported, chunkCodeAST } from "./astParser.service.js";
 
 interface IngestionInput {
     documentId: string;
@@ -11,6 +12,14 @@ interface IngestionInput {
 }
 
 const BATCH_SIZE = 100;
+
+async function streamToString(stream: NodeJS.ReadableStream): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks).toString("utf-8");
+}
 
 export const ingestDocument = async ({
     documentId,
@@ -23,19 +32,6 @@ export const ingestDocument = async ({
     console.log("File:", fileName);
     console.log("MIME:", mimeType);
 
-    // 1. Parser streams text chunks (AsyncIterable<string>)
-    const textStream = parseDocument({
-        stream,
-        fileName,
-        mimeType,
-    });
-
-    // 2. Chunker streams windowed chunks (AsyncIterable<string>)
-    const chunkStream = chunkTextStream(textStream, {
-        chunkSize: 1000,
-        overlap: 200,
-    });
-
     let chunkIndex = 0;
     let totalChars = 0;
     let chunkBatch: {
@@ -46,10 +42,6 @@ export const ingestDocument = async ({
 
     const flushBatch = async () => {
         if (chunkBatch.length === 0) return;
-
-        // Next:
-        // 1. generate embeddings for chunkBatch (e.g., with Gemini batchEmbedContents)
-        // 2. persist chunks + embeddings
 
         await prisma.documentChunk.createMany({
             data: chunkBatch,
@@ -63,29 +55,65 @@ export const ingestDocument = async ({
         chunkBatch = [];
     };
 
-    // 3. Consume chunkStream and buffer into micro-batches
-    for await (const chunk of chunkStream) {
-        totalChars += chunk.length;
-
-        chunkBatch.push({
-            documentId,
-            chunkIndex: chunkIndex++,
-            content: chunk,
+    if (isAstSupported(fileName)) {
+        console.log(`🌲 Using Tree-sitter AST chunker for code file: ${fileName}`);
+        const code = await streamToString(stream);
+        const codeChunks = await chunkCodeAST(code, fileName, {
+            maxChunkChars: 1200,
+            overlapChars: 200,
         });
 
-        if (chunkBatch.length >= BATCH_SIZE) {
-            await flushBatch();
-        }
-    }
+        console.log(`✨ Tree-sitter extracted ${codeChunks.length} semantic AST code chunks`);
 
-    // 4. Flush remaining chunks
-    await flushBatch();
+        for (const codeChunk of codeChunks) {
+            totalChars += codeChunk.content.length;
+            chunkBatch.push({
+                documentId,
+                chunkIndex: chunkIndex++,
+                content: codeChunk.content,
+            });
+
+            if (chunkBatch.length >= BATCH_SIZE) {
+                await flushBatch();
+            }
+        }
+
+        await flushBatch();
+    } else {
+        // Standard document processing (PDF, CSV, TXT, MD)
+        const textStream = parseDocument({
+            stream,
+            fileName,
+            mimeType,
+        });
+
+        const chunkStream = chunkTextStream(textStream, {
+            chunkSize: 1000,
+            overlap: 200,
+        });
+
+        for await (const chunk of chunkStream) {
+            totalChars += chunk.length;
+
+            chunkBatch.push({
+                documentId,
+                chunkIndex: chunkIndex++,
+                content: chunk,
+            });
+
+            if (chunkBatch.length >= BATCH_SIZE) {
+                await flushBatch();
+            }
+        }
+
+        await flushBatch();
+    }
 
     console.log(
         `✅ Ingestion complete: ${chunkIndex} chunks created (${totalChars} characters total)`
     );
 
-    // 5. Process embeddings for only PENDING chunks -> Gemini batch -> pgvector -> READY
+    // Process embeddings for pending chunks -> Gemini batch -> pgvector -> READY
     await processDocumentEmbeddings(documentId);
 
     return {

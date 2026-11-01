@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { parse as parseCsv } from "csv-parse";
 import { PDFParse } from "pdf-parse";
 import { logger } from "../config/logger.js";
+import { isAstSupported, getSupportedCodeExtensions } from "./astParser.service.js";
 
 export interface ParseDocumentInput {
     stream: NodeJS.ReadableStream;
@@ -15,17 +16,18 @@ export interface ParseDocumentInput {
     mimeType?: string;
 }
 
-export const SUPPORTED_EXTENSIONS = [
-    ".md",
-    ".ts",
-    ".txt",
-    ".json",
-    ".py",
-    ".csv",
-    ".pdf",
-] as const;
 
-export type SupportedExtension = (typeof SUPPORTED_EXTENSIONS)[number];
+export const SUPPORTED_EXTENSIONS = Array.from(
+    new Set([
+        ".md",
+        ".txt",
+        ".csv",
+        ".pdf",
+        ...getSupportedCodeExtensions(),
+    ])
+);
+
+export type SupportedExtension = string;
 
 /**
  * Streams plain text, markdown, code, or JSON line-by-line.
@@ -115,42 +117,30 @@ export async function* parseDocument({
 }: ParseDocumentInput): AsyncGenerator<string, void, unknown> {
     const extension = path.extname(fileName).toLowerCase() as SupportedExtension;
 
-    switch (extension) {
-        case ".pdf":
-            yield* parsePdfStream(stream);
-            break;
-
-        case ".csv":
-            yield* parseCsvStream(stream);
-            break;
-
-        case ".txt":
-        case ".md":
-        case ".ts":
-        case ".py":
-        case ".json":
-            yield* parseLineStream(stream);
-            break;
-
-        default: {
-            if (mimeType === "application/pdf") {
-                yield* parsePdfStream(stream);
-                break;
-            }
-            if (mimeType === "text/csv") {
-                yield* parseCsvStream(stream);
-                break;
-            }
-            if (mimeType === "application/json" || mimeType?.startsWith("text/")) {
-                yield* parseLineStream(stream);
-                break;
-            }
-
-            throw new Error(
-                `Unsupported file type for "${fileName}". Supported extensions: ${SUPPORTED_EXTENSIONS.join(
-                    ", "
-                )}`
-            );
-        }
+    if (extension === ".pdf" || mimeType === "application/pdf") {
+        yield* parsePdfStream(stream);
+        return;
     }
+
+    if (extension === ".csv" || mimeType === "text/csv") {
+        yield* parseCsvStream(stream);
+        return;
+    }
+
+    if (
+        extension === ".txt" ||
+        extension === ".md" ||
+        isAstSupported(fileName) ||
+        mimeType === "application/json" ||
+        mimeType?.startsWith("text/")
+    ) {
+        yield* parseLineStream(stream);
+        return;
+    }
+
+    throw new Error(
+        `Unsupported file type for "${fileName}". Supported extensions: ${SUPPORTED_EXTENSIONS.join(
+            ", "
+        )}`
+    );
 }
