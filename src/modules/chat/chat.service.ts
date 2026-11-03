@@ -1,4 +1,5 @@
 import { geminiClient } from "../../config/gemini.js";
+import { logger } from "../../config/logger.js";
 import type { User } from "../../generated/prisma/index.js";
 import { generateQueryEmbedding } from "../../services/embedding.service.js";
 import { searchHybridChunks } from "../../services/vector.service.js";
@@ -14,6 +15,63 @@ import {
 } from "./chat.repository.js";
 
 const GENERATION_MODEL = "gemini-2.5-flash";
+
+/**
+ * Rewrites a follow-up user question into an independent, standalone search query
+ * by resolving ambiguous pronouns ("it", "they", "this") and implicit context from prior messages.
+ */
+export const rewriteFollowUpQuery = async (
+    question: string,
+    history?: Array<{ role: string; content: string }>
+): Promise<string> => {
+    // If it's the first turn or no history exists, skip rewriting to avoid extra latency
+    if (!history || history.length === 0) {
+        return question;
+    }
+
+    // Take only the last 6 messages to stay concise, fast, and within limits
+    const recentMessages = history.slice(-6);
+
+    const historyText = recentMessages
+        .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`)
+        .join("\n");
+
+    const prompt = `You are a search query reformulation assistant.
+Given the conversation history and a follow-up question from the user, rewrite the follow-up question into an independent, self-contained search query.
+
+Rules:
+1. Replace ambiguous pronouns ("it", "they", "this", "that", "these", "such") with the exact subjects/entities mentioned earlier in the conversation.
+2. Keep the query concise, natural, and keyword-rich for document retrieval.
+3. If the user's question is already completely self-contained or is just a greeting/gratitude, return it unchanged.
+4. Output ONLY the rewritten search query. Do not add quotes, markdown, explanations, or prefixes.
+
+Conversation History:
+${historyText}
+
+Follow-up Question: ${question}
+
+Standalone Search Query:`;
+
+    try {
+        const response = await geminiClient.models.generateContent({
+            model: GENERATION_MODEL,
+            contents: prompt,
+            config: {
+                temperature: 0.1,
+                maxOutputTokens: 100,
+            },
+        });
+
+        const rewritten = response.text?.trim();
+        if (rewritten && rewritten !== question) {
+            logger.info(`🔄 Rewrote follow-up query: "${question}" -> "${rewritten}"`);
+        }
+        return rewritten && rewritten.length > 0 ? rewritten : question;
+    } catch (error) {
+        logger.warn(`Failed to rewrite follow-up query, falling back to original: ${error}`);
+        return question;
+    }
+};
 
 interface GenerateAnswerInput {
     question: string;
@@ -134,6 +192,10 @@ export const chatAnswerService = async (
         }
     }
 
+    // Rewrite follow-up question into standalone search query if previous conversation history exists
+    const previousMessages = currentChat.messages || [];
+    const searchQuery = await rewriteFollowUpQuery(question, previousMessages);
+
     // Save user message
     const userMessage = await createMessage(currentChat.id, "user", question);
 
@@ -148,13 +210,13 @@ export const chatAnswerService = async (
         await updateChatTitle(currentChat.id, titleCandidate);
     }
 
-    // Embed question with RETRIEVAL_QUERY taskType
-    const questionEmbedding = await generateQueryEmbedding(question);
+    // Embed search query with RETRIEVAL_QUERY taskType
+    const questionEmbedding = await generateQueryEmbedding(searchQuery);
 
     // Scope search to documents attached to this chat if any exist
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
     const chunks = await searchHybridChunks(
-        question,
+        searchQuery,
         questionEmbedding,
         8,
         user.id,
@@ -330,6 +392,10 @@ export const chatAnswerStreamService = async (
         }
     }
 
+    // Rewrite follow-up question into standalone search query if previous conversation history exists
+    const previousMessages = currentChat.messages || [];
+    const searchQuery = await rewriteFollowUpQuery(question, previousMessages);
+
     // Save user message
     const userMessage = await createMessage(currentChat.id, "user", question);
 
@@ -350,13 +416,13 @@ export const chatAnswerStreamService = async (
         await updateChatTitle(currentChat.id, titleCandidate);
     }
 
-    // Embed question with RETRIEVAL_QUERY taskType
-    const questionEmbedding = await generateQueryEmbedding(question);
+    // Embed search query with RETRIEVAL_QUERY taskType
+    const questionEmbedding = await generateQueryEmbedding(searchQuery);
 
     // Scope hybrid search with RRF to attached documents
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
     const chunks = await searchHybridChunks(
-        question,
+        searchQuery,
         questionEmbedding,
         8,
         user.id,
