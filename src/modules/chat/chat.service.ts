@@ -233,13 +233,12 @@ export const chatAnswerService = async (
                 : "I couldn't find relevant information in your uploaded documents. Please attach or upload a document to get started.";
     } else {
         const context = chunks
-            .map(
-                (chunk, index) =>
-                    `[Source ${index + 1}]
-                    Document ID: ${chunk.documentId}
-                    Chunk: ${chunk.chunkIndex}
-                    ${chunk.content}`
-            )
+            .map((chunk, index) => {
+                const label = chunk.fileName
+                    ? `[Source ${index + 1}: ${chunk.fileName} (Chunk #${chunk.chunkIndex + 1})]`
+                    : `[Source ${index + 1}: Document ${chunk.documentId.slice(0, 8)} (Chunk #${chunk.chunkIndex + 1})]`;
+                return `${label}\n${chunk.content.trim()}`;
+            })
             .join("\n\n---\n\n");
 
         answer = await generateAnswer({
@@ -250,6 +249,7 @@ export const chatAnswerService = async (
 
         sources = chunks.map((chunk) => ({
             documentId: chunk.documentId,
+            fileName: chunk.fileName || undefined,
             chunkIndex: chunk.chunkIndex,
             similarity: chunk.similarity,
         }));
@@ -304,8 +304,9 @@ Instructions:
 2. Ground your answer in the provided excerpts:
    - Synthesize facts, details, conclusions, and recommendations found in the documents.
    - If the context provides partial or related information, provide what is known from the documents and explain how it relates to the user's question.
-3. Only state that information is unavailable if the provided documents are completely unrelated and contain zero information about the topic.
-4. Format your response cleanly using readable markdown with bullet points, bold text, or sections where appropriate.
+3. When citing or discussing details from the excerpts, refer to the document or source (e.g. "[Source 1]", "[Source 2]", or by file name) so the user knows which document supports each statement.
+4. Only state that information is unavailable if the provided documents are completely unrelated and contain zero information about the topic.
+5. Format your response cleanly using readable markdown with bullet points, bold text, or sections where appropriate.
 
 Answer:
     `;
@@ -440,17 +441,17 @@ export const chatAnswerStreamService = async (
         onChunk(answer);
     } else {
         const context = chunks
-            .map(
-                (chunk, index) =>
-                    `[Source ${index + 1}]
-                    Document ID: ${chunk.documentId}
-                    Chunk: ${chunk.chunkIndex}
-                    ${chunk.content}`
-            )
+            .map((chunk, index) => {
+                const label = chunk.fileName
+                    ? `[Source ${index + 1}: ${chunk.fileName} (Chunk #${chunk.chunkIndex + 1})]`
+                    : `[Source ${index + 1}: Document ${chunk.documentId.slice(0, 8)} (Chunk #${chunk.chunkIndex + 1})]`;
+                return `${label}\n${chunk.content.trim()}`;
+            })
             .join("\n\n---\n\n");
 
         sources = chunks.map((chunk) => ({
             documentId: chunk.documentId,
+            fileName: chunk.fileName || undefined,
             chunkIndex: chunk.chunkIndex,
             similarity: chunk.similarity,
         }));

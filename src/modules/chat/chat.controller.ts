@@ -79,7 +79,7 @@ export const chatAnswerStreamController = async (req: Request, res: Response) =>
     res.flushHeaders?.();
 
     try {
-        await chatAnswerStreamService(
+        const result = await chatAnswerStreamService(
             question,
             req.user,
             chatId,
@@ -91,6 +91,9 @@ export const chatAnswerStreamController = async (req: Request, res: Response) =>
                 res.write(`data: ${JSON.stringify({ type: "meta", ...meta })}\n\n`);
             }
         );
+        if (result?.sources && result.sources.length > 0) {
+            res.write(`data: ${JSON.stringify({ type: "sources", sources: result.sources })}\n\n`);
+        }
         res.write(`data: ${JSON.stringify({ type: "done" })}\n\n`);
         res.end();
     } catch (err: any) {

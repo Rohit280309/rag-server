@@ -90,6 +90,7 @@ export const ingestDocument = async ({
         const chunkStream = chunkTextStream(textStream, {
             chunkSize: 1000,
             overlap: 200,
+            headerPrefix: `// File: ${fileName}`,
         });
 
         for await (const chunk of chunkStream) {

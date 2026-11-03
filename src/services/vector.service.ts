@@ -8,6 +8,7 @@ export interface VectorUpdate {
 export interface RetrievedChunk {
     id: string;
     documentId: string;
+    fileName?: string;
     chunkIndex: number;
     content: string;
     similarity: number;
@@ -52,6 +53,7 @@ export const searchHybridChunks = async (
                 SELECT
                     dc.id,
                     dc."documentId",
+                    d."fileName",
                     dc."chunkIndex",
                     dc.content,
                     ROW_NUMBER() OVER (ORDER BY dc.embedding <=> ${vector}::vector) AS dense_rank
@@ -59,6 +61,8 @@ export const searchHybridChunks = async (
                 JOIN "Document" d ON d.id = dc."documentId"
                 WHERE
                     d."tenantId" = ${tenantId}
+                    AND d."deletedAt" IS NULL
+                    AND d.status = 'READY'
                     AND dc."documentId" = ANY(${documentIds}::text[])
                     AND dc.embedding IS NOT NULL
                 ORDER BY dc.embedding <=> ${vector}::vector
@@ -68,6 +72,7 @@ export const searchHybridChunks = async (
                 SELECT
                     dc.id,
                     dc."documentId",
+                    d."fileName",
                     dc."chunkIndex",
                     dc.content,
                     ROW_NUMBER() OVER (
@@ -77,6 +82,8 @@ export const searchHybridChunks = async (
                 JOIN "Document" d ON d.id = dc."documentId"
                 WHERE
                     d."tenantId" = ${tenantId}
+                    AND d."deletedAt" IS NULL
+                    AND d.status = 'READY'
                     AND dc."documentId" = ANY(${documentIds}::text[])
                     AND to_tsvector('english', dc.content) @@ websearch_to_tsquery('english', ${query})
                 ORDER BY ts_rank_cd(to_tsvector('english', dc.content), websearch_to_tsquery('english', ${query})) DESC
@@ -85,6 +92,7 @@ export const searchHybridChunks = async (
             SELECT
                 COALESCE(v.id, t.id) AS id,
                 COALESCE(v."documentId", t."documentId") AS "documentId",
+                COALESCE(v."fileName", t."fileName") AS "fileName",
                 COALESCE(v."chunkIndex", t."chunkIndex") AS "chunkIndex",
                 COALESCE(v.content, t.content) AS content,
                 ROUND(
@@ -108,6 +116,7 @@ export const searchHybridChunks = async (
             SELECT
                 dc.id,
                 dc."documentId",
+                d."fileName",
                 dc."chunkIndex",
                 dc.content,
                 ROW_NUMBER() OVER (ORDER BY dc.embedding <=> ${vector}::vector) AS dense_rank
@@ -115,6 +124,8 @@ export const searchHybridChunks = async (
             JOIN "Document" d ON d.id = dc."documentId"
             WHERE
                 d."tenantId" = ${tenantId}
+                AND d."deletedAt" IS NULL
+                AND d.status = 'READY'
                 AND dc.embedding IS NOT NULL
             ORDER BY dc.embedding <=> ${vector}::vector
             LIMIT ${candidateLimit}
@@ -123,6 +134,7 @@ export const searchHybridChunks = async (
             SELECT
                 dc.id,
                 dc."documentId",
+                d."fileName",
                 dc."chunkIndex",
                 dc.content,
                 ROW_NUMBER() OVER (
@@ -132,6 +144,8 @@ export const searchHybridChunks = async (
             JOIN "Document" d ON d.id = dc."documentId"
             WHERE
                 d."tenantId" = ${tenantId}
+                AND d."deletedAt" IS NULL
+                AND d.status = 'READY'
                 AND to_tsvector('english', dc.content) @@ websearch_to_tsquery('english', ${query})
             ORDER BY ts_rank_cd(to_tsvector('english', dc.content), websearch_to_tsquery('english', ${query})) DESC
             LIMIT ${candidateLimit}
@@ -139,6 +153,7 @@ export const searchHybridChunks = async (
         SELECT
             COALESCE(v.id, t.id) AS id,
             COALESCE(v."documentId", t."documentId") AS "documentId",
+            COALESCE(v."fileName", t."fileName") AS "fileName",
             COALESCE(v."chunkIndex", t."chunkIndex") AS "chunkIndex",
             COALESCE(v.content, t.content) AS content,
             ROUND(
@@ -170,6 +185,7 @@ export const searchSimilarChunks = async (
             SELECT
                 dc.id,
                 dc."documentId",
+                d."fileName",
                 dc."chunkIndex",
                 dc.content,
                 1 - (dc.embedding <=> ${vector}::vector) AS similarity
@@ -178,6 +194,8 @@ export const searchSimilarChunks = async (
                 ON d.id = dc."documentId"
             WHERE
                 d."tenantId" = ${tenantId}
+                AND d."deletedAt" IS NULL
+                AND d.status = 'READY'
                 AND dc."documentId" = ANY(${documentIds}::text[])
                 AND dc.embedding IS NOT NULL
             ORDER BY dc.embedding <=> ${vector}::vector
@@ -189,6 +207,7 @@ export const searchSimilarChunks = async (
         SELECT
             dc.id,
             dc."documentId",
+            d."fileName",
             dc."chunkIndex",
             dc.content,
             1 - (dc.embedding <=> ${vector}::vector) AS similarity
@@ -197,6 +216,8 @@ export const searchSimilarChunks = async (
             ON d.id = dc."documentId"
         WHERE
             d."tenantId" = ${tenantId}
+            AND d."deletedAt" IS NULL
+            AND d.status = 'READY'
             AND dc.embedding IS NOT NULL
         ORDER BY dc.embedding <=> ${vector}::vector
         LIMIT ${limit}
