@@ -1,4 +1,5 @@
 import prisma from "../config/db.js";
+import { Prisma } from "../generated/prisma/index.js";
 
 export interface VectorUpdate {
     chunkId: string;
@@ -21,19 +22,25 @@ export const saveEmbeddings = async (
         return;
     }
 
-    await prisma.$transaction(
-        updates.map(({ chunkId, embedding }) => {
-            const vector = `[${embedding.join(",")}]`;
+    // Process in batches of 500 to stay well within PostgreSQL query parameter limits
+    const BATCH_SIZE = 500;
+    for (let i = 0; i < updates.length; i += BATCH_SIZE) {
+        const batch = updates.slice(i, i + BATCH_SIZE);
+        const valueTuples = batch.map(
+            ({ chunkId, embedding }) =>
+                Prisma.sql`(${chunkId}::text, ${`[${embedding.join(",")}]`}::vector)`
+        );
 
-            return prisma.$executeRaw`
-                UPDATE "DocumentChunk"
-                SET
-                    "embedding" = ${vector}::vector,
-                    "embeddingStatus" = 'COMPLETED'::"DocumentEmbeddingStatus"
-                WHERE "id" = ${chunkId}
-            `;
-        })
-    );
+        await prisma.$executeRaw`
+            UPDATE "DocumentChunk" AS dc
+            SET
+                "embedding" = v.embedding,
+                "embeddingStatus" = 'COMPLETED'::"DocumentEmbeddingStatus",
+                "updatedAt" = CURRENT_TIMESTAMP
+            FROM (VALUES ${Prisma.join(valueTuples)}) AS v(id, embedding)
+            WHERE dc.id = v.id;
+        `;
+    }
 };
 
 export const searchHybridChunks = async (
