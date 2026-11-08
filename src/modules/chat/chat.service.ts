@@ -22,7 +22,7 @@ const GENERATION_MODEL = "gemini-2.5-flash";
  */
 export const rewriteFollowUpQuery = async (
     question: string,
-    history?: Array<{ role: string; content: string }>
+    history?: Array<{ role: string; content: string }> | undefined
 ): Promise<string> => {
     // If it's the first turn or no history exists, skip rewriting to avoid extra latency
     if (!history || history.length === 0) {
@@ -167,8 +167,9 @@ export const deleteChatService = async (chatId: string, userId: string) => {
 export const chatAnswerService = async (
     question: string,
     user: User,
-    chatId?: string,
-    documentId?: string
+    chatId?: string | undefined,
+    documentId?: string | undefined,
+    timeZone?: string | undefined
 ) => {
     let currentChat: any = null;
 
@@ -245,6 +246,7 @@ export const chatAnswerService = async (
             question,
             context,
             history: currentChat.messages,
+            timeZone,
         });
 
         sources = chunks.map((chunk) => ({
@@ -275,8 +277,30 @@ export const chatAnswerService = async (
 const buildAugmentedPrompt = (
     question: string,
     context: string,
-    history?: Array<{ role: string; content: string }>
+    history?: Array<{ role: string; content: string }> | undefined,
+    timeZone?: string | undefined
 ): string => {
+    let currentDate = "";
+    try {
+        currentDate = new Date().toLocaleDateString("en-US", {
+            timeZone: timeZone || "UTC",
+            weekday: "long",
+            year: "numeric",
+            month: "long",
+            day: "numeric",
+        });
+    } catch {
+        currentDate = new Date().toLocaleDateString("en-US", {
+            timeZone: "UTC",
+            weekday: "long",
+            year: "numeric",
+            month: "long",
+            day: "numeric",
+        });
+    }
+
+    const timeZoneNotice = timeZone ? ` (${timeZone})` : " (UTC)";
+
     let historySection = "";
     if (history && history.length > 0) {
         const recent = history.slice(-4);
@@ -288,8 +312,7 @@ const buildAugmentedPrompt = (
     return `
 You are an intelligent knowledge assistant analyzing the user's documents.
 
-Your objective:
-Provide a clear, accurate, and comprehensive answer to the user's question using the relevant context retrieved from their documents.
+Current System Date: ${currentDate}${timeZoneNotice}
 
 Context from Documents:
 ${context}
@@ -298,15 +321,22 @@ User's Question:
 ${question}
 
 Instructions:
-1. Interpret the user's inquiry flexibly:
-   - Understand synonyms, paraphrasing, implied concepts, typos, or different ways of framing the question.
-   - If the user asks about an idea, improvement, policy, or problem described in the context, connect the dots and explain it clearly.
-2. Ground your answer in the provided excerpts:
-   - Synthesize facts, details, conclusions, and recommendations found in the documents.
-   - If the context provides partial or related information, provide what is known from the documents and explain how it relates to the user's question.
-3. When citing or discussing details from the excerpts, refer to the document or source (e.g. "[Source 1]", "[Source 2]", or by file name) so the user knows which document supports each statement.
-4. Only state that information is unavailable if the provided documents are completely unrelated and contain zero information about the topic.
-5. Format your response cleanly using readable markdown with bullet points, bold text, or sections where appropriate.
+1. Direct Answer First:
+   - Answer the user's specific question directly in the very first sentence.
+   - If the user asks for a specific quantity, duration, calculation, status, or fact, state the exact computed result immediately.
+   - Be concise and focused. Do NOT regurgitate the document's entire background, candidate history, or unrelated sections unless the user explicitly asks for a full overview.
+
+2. Temporal Reasoning & Date Math:
+   - When calculating durations for items marked as "Present", "Currently", "Ongoing", or "Active", compute the elapsed time up to the Current System Date (${currentDate}).
+   - When asked for total experience or duration, sum the individual periods accurately and present the total clearly in years and months (e.g., "X years and Y months"). Provide a concise 1-2 bullet breakdown showing how each period contributes to the total.
+
+3. Grounding & Citations:
+   - Ground all statements strictly in the provided excerpts. Connect implied concepts, synonyms, or role titles flexibly.
+   - Attribute facts to their sources (e.g., "[Source 1]" or by file name).
+   - Only state that information is unavailable if the excerpts contain zero relevant data.
+
+4. Formatting:
+   - Use clean, readable markdown (bold key metrics, concise bullet points). Avoid repetitive preamble, meta-commentary, or speculative disclaimers.
 
 Answer:
     `;
@@ -316,8 +346,12 @@ export const generateAnswer = async ({
     question,
     context,
     history,
-}: GenerateAnswerInput & { history?: Array<{ role: string; content: string }> }): Promise<string> => {
-    const prompt = buildAugmentedPrompt(question, context, history);
+    timeZone,
+}: GenerateAnswerInput & {
+    history?: Array<{ role: string; content: string }> | undefined;
+    timeZone?: string | undefined;
+}): Promise<string> => {
+    const prompt = buildAugmentedPrompt(question, context, history, timeZone);
 
     const response = await geminiClient.models.generateContent({
         model: GENERATION_MODEL,
@@ -338,13 +372,15 @@ export const generateAnswerStream = async ({
     context,
     history,
     onChunk,
+    timeZone,
 }: {
     question: string;
     context: string;
-    history?: Array<{ role: string; content: string }>;
+    history?: Array<{ role: string; content: string }> | undefined;
     onChunk: (text: string) => void;
+    timeZone?: string | undefined;
 }): Promise<string> => {
-    const prompt = buildAugmentedPrompt(question, context, history);
+    const prompt = buildAugmentedPrompt(question, context, history, timeZone);
 
     const responseStream = await geminiClient.models.generateContentStream({
         model: GENERATION_MODEL,
@@ -369,7 +405,8 @@ export const chatAnswerStreamService = async (
     chatId: string | undefined,
     documentId: string | undefined,
     onChunk: (text: string) => void,
-    onMeta: (meta: any) => void
+    onMeta: (meta: any) => void,
+    timeZone?: string | undefined
 ) => {
     let currentChat: any = null;
 
@@ -461,6 +498,7 @@ export const chatAnswerStreamService = async (
             context,
             history: currentChat.messages,
             onChunk,
+            timeZone,
         });
     }
 

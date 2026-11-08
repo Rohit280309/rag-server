@@ -63,14 +63,16 @@ export const deleteChatController = asyncHandler(
 
 export const chatAnswerController = asyncHandler(
     async (req: Request, res: Response) => {
-        const { question, chatId, documentId } = req.body;
-        const result = await chatAnswerService(question, req.user, chatId, documentId);
+        const { question, chatId, documentId, timeZone } = req.body;
+        const userTimeZone = (req.headers["x-user-timezone"] as string) || timeZone;
+        const result = await chatAnswerService(question, req.user, chatId, documentId, userTimeZone);
         res.status(200).json(new ApiResponse(true, "Answer generated successfully", result));
     }
 );
 
 export const chatAnswerStreamController = async (req: Request, res: Response) => {
-    const { question, chatId, documentId } = req.body;
+    const { question, chatId, documentId, timeZone } = req.body;
+    const userTimeZone = (req.headers["x-user-timezone"] as string) || timeZone;
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -89,7 +91,8 @@ export const chatAnswerStreamController = async (req: Request, res: Response) =>
             },
             (meta) => {
                 res.write(`data: ${JSON.stringify({ type: "meta", ...meta })}\n\n`);
-            }
+            },
+            userTimeZone
         );
         if (result?.sources && result.sources.length > 0) {
             res.write(`data: ${JSON.stringify({ type: "sources", sources: result.sources })}\n\n`);
