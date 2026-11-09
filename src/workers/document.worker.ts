@@ -61,6 +61,7 @@ const processMessage = async (messageBody: string) => {
                 documentId: document.id,
                 fileName: document.fileName,
                 mimeType: document.mimeType,
+                tenantId: document.tenantId,
                 stream: Readable.from(
                     response.Body as AsyncIterable<Uint8Array>
                 ),

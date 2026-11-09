@@ -48,6 +48,7 @@ model Document {
 
 model DocumentChunk {
   id              String                  @id @default(uuid())
+  tenantId        String
   documentId      String
   chunkIndex      Int
   content         String
@@ -60,6 +61,8 @@ model DocumentChunk {
 
   @@unique([documentId, chunkIndex])
   @@index([documentId])
+  @@index([tenantId])
+  @@index([tenantId, documentId])
 }
 
 model Chat {

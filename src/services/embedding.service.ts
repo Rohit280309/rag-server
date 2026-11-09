@@ -5,7 +5,9 @@ import { saveEmbeddings } from "./vector.service.js";
 
 const EMBEDDING_MODEL = "gemini-embedding-001";
 const EMBEDDING_DIMENSION = 768;
-const EMBEDDING_BATCH_SIZE = 50;
+const EMBEDDING_BATCH_SIZE = 20; // 20 chunks (~20k chars / ~5k tokens)
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export type EmbeddingTaskType =
     | "RETRIEVAL_DOCUMENT"
@@ -50,16 +52,49 @@ export const generateEmbeddings = async (
         config.title = title;
     }
 
-    const response = await geminiClient.models.embedContent({
-        model: EMBEDDING_MODEL,
-        contents: inputs.map((input) => ({
-            parts: [{ text: input.text }],
-        })),
-        config,
-    });
+    let response: any;
+    const maxRetries = 4;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            response = await geminiClient.models.embedContent({
+                model: EMBEDDING_MODEL,
+                contents: inputs.map((input) => ({
+                    parts: [{ text: input.text }],
+                })),
+                config,
+            });
+            break;
+        } catch (error: any) {
+            const isRateLimit =
+                error?.status === 429 ||
+                error?.code === 429 ||
+                error?.message?.includes("429") ||
+                error?.message?.includes("RESOURCE_EXHAUSTED") ||
+                error?.status === 503;
+
+            if (isRateLimit && attempt < maxRetries) {
+                let waitMs = Math.min(3000 * Math.pow(2, attempt), 65000); // 3s, 6s, 12s, 24s
+                if (typeof error?.message === "string" && error.message.includes("retry in")) {
+                    const match = error.message.match(/retry in ([\d\.]+)s/);
+                    if (match && match[1]) {
+                        const parsedSec = Math.ceil(parseFloat(match[1]));
+                        if (parsedSec > 0) {
+                            waitMs = Math.min((parsedSec + 1) * 1000, 65000);
+                        }
+                    }
+                }
+                logger.warn(
+                    `⏳ Gemini embedding rate limit (429/RESOURCE_EXHAUSTED) hit on attempt ${attempt + 1}/${maxRetries}. Backing off for ${(waitMs / 1000).toFixed(1)}s before retry...`
+                );
+                await sleep(waitMs);
+                continue;
+            }
+            throw error;
+        }
+    }
 
     const embeddings = response.embeddings?.map(
-        (embedding) => embedding.values ?? []
+        (embedding: any) => embedding.values ?? []
     );
 
     if (!embeddings || embeddings.length !== inputs.length) {
@@ -105,12 +140,22 @@ export const generateQueryEmbedding = async (
 export const processDocumentEmbeddings = async (
     documentId: string
 ): Promise<{ totalChunks: number; embeddedChunks: number }> => {
-    // 1. Mark document embeddingStatus as PROCESSING
+    // 1. Mark document embeddingStatus as PROCESSING and reset any previously FAILED chunks
     await prisma.document.update({
         where: { id: documentId },
         data: {
             status: "EMBEDDING",
             embeddingStatus: "PROCESSING",
+        },
+    });
+
+    await prisma.documentChunk.updateMany({
+        where: {
+            documentId,
+            embeddingStatus: "FAILED",
+        },
+        data: {
+            embeddingStatus: "PENDING",
         },
     });
 
@@ -149,7 +194,7 @@ export const processDocumentEmbeddings = async (
             });
 
             try {
-                // 4. Gemini batch embedding with RETRIEVAL_DOCUMENT taskType
+                // 4. Gemini batch embedding with RETRIEVAL_DOCUMENT taskType (with auto-retry on 429)
                 const embeddings = await generateEmbeddings(
                     pendingChunks.map((chunk) => ({ text: chunk.content })),
                     "RETRIEVAL_DOCUMENT"
@@ -164,7 +209,12 @@ export const processDocumentEmbeddings = async (
                 );
 
                 embeddedCount += pendingChunks.length;
-            } catch (batchError) {
+                await sleep(500); // Polite pause between batches to smooth out token rate limits
+            } catch (batchError: any) {
+                logger.error(
+                    `❌ Failed to generate/save embeddings for chunk batch starting at #${pendingChunks[0]?.chunkIndex}: ${batchError?.message || batchError}`
+                );
+
                 // Mark current batch as FAILED
                 await prisma.documentChunk.updateMany({
                     where: {

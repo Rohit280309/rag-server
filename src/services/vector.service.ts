@@ -67,7 +67,7 @@ export const searchHybridChunks = async (
                 FROM "DocumentChunk" dc
                 JOIN "Document" d ON d.id = dc."documentId"
                 WHERE
-                    d."tenantId" = ${tenantId}
+                    dc."tenantId" = ${tenantId}
                     AND d."deletedAt" IS NULL
                     AND d.status = 'READY'
                     AND dc."documentId" = ANY(${documentIds}::text[])
@@ -88,7 +88,7 @@ export const searchHybridChunks = async (
                 FROM "DocumentChunk" dc
                 JOIN "Document" d ON d.id = dc."documentId"
                 WHERE
-                    d."tenantId" = ${tenantId}
+                    dc."tenantId" = ${tenantId}
                     AND d."deletedAt" IS NULL
                     AND d.status = 'READY'
                     AND dc."documentId" = ANY(${documentIds}::text[])
@@ -130,7 +130,7 @@ export const searchHybridChunks = async (
             FROM "DocumentChunk" dc
             JOIN "Document" d ON d.id = dc."documentId"
             WHERE
-                d."tenantId" = ${tenantId}
+                dc."tenantId" = ${tenantId}
                 AND d."deletedAt" IS NULL
                 AND d.status = 'READY'
                 AND dc.embedding IS NOT NULL
@@ -150,7 +150,7 @@ export const searchHybridChunks = async (
             FROM "DocumentChunk" dc
             JOIN "Document" d ON d.id = dc."documentId"
             WHERE
-                d."tenantId" = ${tenantId}
+                dc."tenantId" = ${tenantId}
                 AND d."deletedAt" IS NULL
                 AND d.status = 'READY'
                 AND to_tsvector('english', dc.content) @@ websearch_to_tsquery('english', ${query})
@@ -200,7 +200,7 @@ export const searchSimilarChunks = async (
             JOIN "Document" d
                 ON d.id = dc."documentId"
             WHERE
-                d."tenantId" = ${tenantId}
+                dc."tenantId" = ${tenantId}
                 AND d."deletedAt" IS NULL
                 AND d.status = 'READY'
                 AND dc."documentId" = ANY(${documentIds}::text[])
@@ -222,7 +222,7 @@ export const searchSimilarChunks = async (
         JOIN "Document" d
             ON d.id = dc."documentId"
         WHERE
-            d."tenantId" = ${tenantId}
+            dc."tenantId" = ${tenantId}
             AND d."deletedAt" IS NULL
             AND d.status = 'READY'
             AND dc.embedding IS NOT NULL

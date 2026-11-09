@@ -9,6 +9,7 @@ interface IngestionInput {
     fileName: string;
     mimeType: string;
     stream: NodeJS.ReadableStream;
+    tenantId?: string;
 }
 
 const BATCH_SIZE = 100;
@@ -26,15 +27,29 @@ export const ingestDocument = async ({
     fileName,
     mimeType,
     stream,
+    tenantId,
 }: IngestionInput) => {
     console.log("📥 Starting ingestion");
     console.log("Document:", documentId);
     console.log("File:", fileName);
     console.log("MIME:", mimeType);
 
+    let resolvedTenantId = tenantId;
+    if (!resolvedTenantId) {
+        const doc = await prisma.document.findUnique({
+            where: { id: documentId },
+            select: { tenantId: true },
+        });
+        if (!doc) {
+            throw new Error(`Document with id ${documentId} not found`);
+        }
+        resolvedTenantId = doc.tenantId;
+    }
+
     let chunkIndex = 0;
     let totalChars = 0;
     let chunkBatch: {
+        tenantId: string;
         documentId: string;
         chunkIndex: number;
         content: string;
@@ -68,6 +83,7 @@ export const ingestDocument = async ({
         for (const codeChunk of codeChunks) {
             totalChars += codeChunk.content.length;
             chunkBatch.push({
+                tenantId: resolvedTenantId,
                 documentId,
                 chunkIndex: chunkIndex++,
                 content: codeChunk.content,
@@ -97,6 +113,7 @@ export const ingestDocument = async ({
             totalChars += chunk.length;
 
             chunkBatch.push({
+                tenantId: resolvedTenantId,
                 documentId,
                 chunkIndex: chunkIndex++,
                 content: chunk,
