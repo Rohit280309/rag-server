@@ -21,3 +21,23 @@ export interface DocumentCreateData {
     s3Key: string,
     status: "PENDING",
 }
+
+export interface DocumentItemResponse {
+    id: string;
+    fileName: string;
+    mimeType: string;
+    fileSize: number;
+    status: string;
+    embeddingStatus: string;
+    chunkCount: number;
+    createdAt: Date;
+    updatedAt: Date;
+}
+
+export interface DocumentStatusResponse {
+    id: string;
+    fileName: string;
+    status: string;
+    embeddingStatus: string;
+    chunkCount: number;
+}
