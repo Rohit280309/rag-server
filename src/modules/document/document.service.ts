@@ -19,6 +19,7 @@ import { PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { s3Client } from "../../config/s3.js";
 import { ApiError } from "../../utils/apiError.js";
+import { invalidateDocumentCache } from "../../services/semanticCache.service.js";
 
 export const documentUploadService = async (
     fileData: DocumentUploadInput,
@@ -131,6 +132,9 @@ export const deleteDocumentService = async (
 
     // 4. Soft-delete the document record
     await softDeleteDocument(documentId);
+
+    // 5. Purge any cached answers referencing this document
+    await invalidateDocumentCache(tenantId, documentId);
 
     return {
         success: true,

@@ -2,6 +2,7 @@ import prisma from "../config/db.js";
 import { geminiClient } from "../config/gemini.js";
 import { logger } from "../config/logger.js";
 import { saveEmbeddings } from "./vector.service.js";
+import { invalidateDocumentCache } from "./semanticCache.service.js";
 
 const EMBEDDING_MODEL = "gemini-embedding-001";
 const EMBEDDING_DIMENSION = 768;
@@ -254,13 +255,19 @@ export const processDocumentEmbeddings = async (
         });
 
         // 7. Transition document status to READY and embeddingStatus to COMPLETED
-        await prisma.document.update({
+        const updatedDoc = await prisma.document.update({
             where: { id: documentId },
             data: {
                 status: "READY",
                 embeddingStatus: "COMPLETED",
             },
+            select: {
+                tenantId: true,
+            },
         });
+
+        // Invalidate tenant-wide semantic cache so new document content can be retrieved
+        await invalidateDocumentCache(updatedDoc.tenantId, documentId);
 
         logger.info(
             `🎉 Document ${documentId} is READY! (${totalChunks} chunks embedded in pgvector)`

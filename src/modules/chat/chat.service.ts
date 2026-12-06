@@ -5,6 +5,11 @@ import { generateQueryEmbedding } from "../../services/embedding.service.js";
 import { searchHybridChunks } from "../../services/vector.service.js";
 import { rerankChunks } from "../../services/rerank.service.js";
 import {
+    lookupExactCache,
+    lookupSemanticCache,
+    storeSemanticCache,
+} from "../../services/semanticCache.service.js";
+import {
     findUserChats,
     findChatById,
     createChat,
@@ -34,6 +39,8 @@ interface RetrievedContextResult {
         similarity: number;
     }>;
     emptyReason: string | null;
+    cachedAnswer?: string | undefined;
+    questionEmbedding?: number[] | undefined;
 }
 
 /**
@@ -182,9 +189,34 @@ export const deleteChatService = async (chatId: string, userId: string) => {
 const retrieveRerankedContext = async (
     searchQuery: string,
     userId: string,
-    attachedDocIds: string[]
+    attachedDocIds: string[],
+    timeZone?: string | undefined
 ): Promise<RetrievedContextResult> => {
+    const cacheScope = { tenantId: userId, attachedDocIds, timeZone };
+
+    // Tier 1: Exact normalized query cache lookup (zero AI calls)
+    const exactHit = await lookupExactCache(searchQuery, cacheScope);
+    if (exactHit) {
+        return {
+            context: "",
+            sources: exactHit.sources,
+            emptyReason: null,
+            cachedAnswer: exactHit.answer,
+        };
+    }
+
     const questionEmbedding = await generateQueryEmbedding(searchQuery);
+
+    // Tier 2: Semantic vector similarity cache lookup via Redis 8 HNSW
+    const semanticHit = await lookupSemanticCache(searchQuery, questionEmbedding, cacheScope);
+    if (semanticHit) {
+        return {
+            context: "",
+            sources: semanticHit.sources,
+            emptyReason: null,
+            cachedAnswer: semanticHit.answer,
+        };
+    }
 
     const candidateChunks = await searchHybridChunks(
         searchQuery,
@@ -223,7 +255,7 @@ const retrieveRerankedContext = async (
         similarity: chunk.similarity,
     }));
 
-    return { context, sources, emptyReason: null };
+    return { context, sources, emptyReason: null, questionEmbedding };
 };
 
 export const chatAnswerService = async (
@@ -273,22 +305,36 @@ export const chatAnswerService = async (
         await updateChatTitle(currentChat.id, titleCandidate);
     }
 
-    // Scope search to documents attached to this chat if any exist, then rerank top candidates
+    // Scope search to documents attached to this chat if any exist, check semantic cache, then rerank top candidates
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
-    const { context, sources, emptyReason } = await retrieveRerankedContext(
-        searchQuery,
-        user.id,
-        attachedDocIds
-    );
+    const { context, sources, emptyReason, cachedAnswer, questionEmbedding } =
+        await retrieveRerankedContext(searchQuery, user.id, attachedDocIds, timeZone);
 
-    const answer = emptyReason
-        ? emptyReason
-        : await generateAnswer({
+    let answer = "";
+    if (cachedAnswer) {
+        answer = cachedAnswer;
+    } else if (emptyReason) {
+        answer = emptyReason;
+    } else {
+        answer = await generateAnswer({
             question,
             context,
             history: currentChat.messages,
             timeZone,
         });
+
+        if (questionEmbedding) {
+            await storeSemanticCache({
+                tenantId: user.id,
+                attachedDocIds,
+                timeZone,
+                query: searchQuery,
+                embedding: questionEmbedding,
+                answer,
+                sources,
+            });
+        }
+    }
 
     // Save assistant message
     const assistantMessage = await createMessage(
@@ -487,17 +533,17 @@ export const chatAnswerStreamService = async (
         await updateChatTitle(currentChat.id, titleCandidate);
     }
 
-    // Scope hybrid search with RRF to attached documents, then rerank top candidates
+    // Scope hybrid search with RRF to attached documents, check semantic cache, then rerank top candidates
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
-    const { context, sources, emptyReason } = await retrieveRerankedContext(
-        searchQuery,
-        user.id,
-        attachedDocIds
-    );
+    const { context, sources, emptyReason, cachedAnswer, questionEmbedding } =
+        await retrieveRerankedContext(searchQuery, user.id, attachedDocIds, timeZone);
 
     let answer = "";
 
-    if (emptyReason) {
+    if (cachedAnswer) {
+        answer = cachedAnswer;
+        onChunk(answer);
+    } else if (emptyReason) {
         answer = emptyReason;
         onChunk(answer);
     } else {
@@ -508,6 +554,18 @@ export const chatAnswerStreamService = async (
             onChunk,
             timeZone,
         });
+
+        if (questionEmbedding) {
+            await storeSemanticCache({
+                tenantId: user.id,
+                attachedDocIds,
+                timeZone,
+                query: searchQuery,
+                embedding: questionEmbedding,
+                answer,
+                sources,
+            });
+        }
     }
 
     // Save assistant message
