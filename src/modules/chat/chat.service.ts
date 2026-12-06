@@ -3,6 +3,7 @@ import { logger } from "../../config/logger.js";
 import type { User } from "../../generated/prisma/index.js";
 import { generateQueryEmbedding } from "../../services/embedding.service.js";
 import { searchHybridChunks } from "../../services/vector.service.js";
+import { rerankChunks } from "../../services/rerank.service.js";
 import {
     findUserChats,
     findChatById,
@@ -15,6 +16,25 @@ import {
 } from "./chat.repository.js";
 
 const GENERATION_MODEL = "gemini-2.5-flash";
+
+const HYBRID_CANDIDATE_LIMIT = 20;
+const RERANK_TOP_K = 5;
+
+interface GenerateAnswerInput {
+    question: string;
+    context: string;
+}
+
+interface RetrievedContextResult {
+    context: string;
+    sources: Array<{
+        documentId: string;
+        fileName?: string | undefined;
+        chunkIndex: number;
+        similarity: number;
+    }>;
+    emptyReason: string | null;
+}
 
 /**
  * Rewrites a follow-up user question into an independent, standalone search query
@@ -73,11 +93,6 @@ Standalone Search Query:`;
     }
 };
 
-interface GenerateAnswerInput {
-    question: string;
-    context: string;
-}
-
 const serializeChat = (chat: any) => {
     return {
         ...chat,
@@ -85,12 +100,12 @@ const serializeChat = (chat: any) => {
             ...d,
             document: d.document
                 ? {
-                      ...d.document,
-                      fileSize:
-                          d.document.fileSize != null
-                              ? Number(d.document.fileSize)
-                              : 0,
-                  }
+                    ...d.document,
+                    fileSize:
+                        d.document.fileSize != null
+                            ? Number(d.document.fileSize)
+                            : 0,
+                }
                 : undefined,
         })),
     };
@@ -136,12 +151,12 @@ export const attachDocumentService = async (
         ...result,
         document: result.document
             ? {
-                  ...result.document,
-                  fileSize:
-                      result.document.fileSize != null
-                          ? Number(result.document.fileSize)
-                          : 0,
-              }
+                ...result.document,
+                fileSize:
+                    result.document.fileSize != null
+                        ? Number(result.document.fileSize)
+                        : 0,
+            }
             : undefined,
     };
 };
@@ -162,6 +177,53 @@ export const detachDocumentService = async (
 export const deleteChatService = async (chatId: string, userId: string) => {
     await deleteChat(chatId, userId);
     return { success: true };
+};
+
+const retrieveRerankedContext = async (
+    searchQuery: string,
+    userId: string,
+    attachedDocIds: string[]
+): Promise<RetrievedContextResult> => {
+    const questionEmbedding = await generateQueryEmbedding(searchQuery);
+
+    const candidateChunks = await searchHybridChunks(
+        searchQuery,
+        questionEmbedding,
+        HYBRID_CANDIDATE_LIMIT,
+        userId,
+        attachedDocIds.length > 0 ? attachedDocIds : undefined
+    );
+
+    if (candidateChunks.length === 0) {
+        return {
+            context: "",
+            sources: [],
+            emptyReason:
+                attachedDocIds.length > 0
+                    ? "I couldn't find relevant information in the documents attached to this chat."
+                    : "I couldn't find relevant information in your uploaded documents. Please attach or upload a document to get started.",
+        };
+    }
+
+    const chunks = await rerankChunks(searchQuery, candidateChunks, RERANK_TOP_K);
+
+    const context = chunks
+        .map((chunk, index) => {
+            const label = chunk.fileName
+                ? `[Source ${index + 1}: ${chunk.fileName} (Chunk #${chunk.chunkIndex + 1})]`
+                : `[Source ${index + 1}: Document ${chunk.documentId.slice(0, 8)} (Chunk #${chunk.chunkIndex + 1})]`;
+            return `${label}\n${chunk.content.trim()}`;
+        })
+        .join("\n\n---\n\n");
+
+    const sources = chunks.map((chunk) => ({
+        documentId: chunk.documentId,
+        fileName: chunk.fileName || undefined,
+        chunkIndex: chunk.chunkIndex,
+        similarity: chunk.similarity,
+    }));
+
+    return { context, sources, emptyReason: null };
 };
 
 export const chatAnswerService = async (
@@ -211,51 +273,22 @@ export const chatAnswerService = async (
         await updateChatTitle(currentChat.id, titleCandidate);
     }
 
-    // Embed search query with RETRIEVAL_QUERY taskType
-    const questionEmbedding = await generateQueryEmbedding(searchQuery);
-
-    // Scope search to documents attached to this chat if any exist
+    // Scope search to documents attached to this chat if any exist, then rerank top candidates
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
-    const chunks = await searchHybridChunks(
+    const { context, sources, emptyReason } = await retrieveRerankedContext(
         searchQuery,
-        questionEmbedding,
-        8,
         user.id,
-        attachedDocIds.length > 0 ? attachedDocIds : undefined
+        attachedDocIds
     );
 
-    let answer = "";
-    let sources: Array<{ documentId: string; chunkIndex: number; similarity: number }> = [];
-
-    if (chunks.length === 0) {
-        answer =
-            attachedDocIds.length > 0
-                ? "I couldn't find relevant information in the documents attached to this chat."
-                : "I couldn't find relevant information in your uploaded documents. Please attach or upload a document to get started.";
-    } else {
-        const context = chunks
-            .map((chunk, index) => {
-                const label = chunk.fileName
-                    ? `[Source ${index + 1}: ${chunk.fileName} (Chunk #${chunk.chunkIndex + 1})]`
-                    : `[Source ${index + 1}: Document ${chunk.documentId.slice(0, 8)} (Chunk #${chunk.chunkIndex + 1})]`;
-                return `${label}\n${chunk.content.trim()}`;
-            })
-            .join("\n\n---\n\n");
-
-        answer = await generateAnswer({
+    const answer = emptyReason
+        ? emptyReason
+        : await generateAnswer({
             question,
             context,
             history: currentChat.messages,
             timeZone,
         });
-
-        sources = chunks.map((chunk) => ({
-            documentId: chunk.documentId,
-            fileName: chunk.fileName || undefined,
-            chunkIndex: chunk.chunkIndex,
-            similarity: chunk.similarity,
-        }));
-    }
 
     // Save assistant message
     const assistantMessage = await createMessage(
@@ -454,45 +487,20 @@ export const chatAnswerStreamService = async (
         await updateChatTitle(currentChat.id, titleCandidate);
     }
 
-    // Embed search query with RETRIEVAL_QUERY taskType
-    const questionEmbedding = await generateQueryEmbedding(searchQuery);
-
-    // Scope hybrid search with RRF to attached documents
+    // Scope hybrid search with RRF to attached documents, then rerank top candidates
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
-    const chunks = await searchHybridChunks(
+    const { context, sources, emptyReason } = await retrieveRerankedContext(
         searchQuery,
-        questionEmbedding,
-        8,
         user.id,
-        attachedDocIds.length > 0 ? attachedDocIds : undefined
+        attachedDocIds
     );
 
     let answer = "";
-    let sources: Array<{ documentId: string; chunkIndex: number; similarity: number }> = [];
 
-    if (chunks.length === 0) {
-        answer =
-            attachedDocIds.length > 0
-                ? "I couldn't find relevant information in the documents attached to this chat."
-                : "I couldn't find relevant information in your uploaded documents. Please attach or upload a document to get started.";
+    if (emptyReason) {
+        answer = emptyReason;
         onChunk(answer);
     } else {
-        const context = chunks
-            .map((chunk, index) => {
-                const label = chunk.fileName
-                    ? `[Source ${index + 1}: ${chunk.fileName} (Chunk #${chunk.chunkIndex + 1})]`
-                    : `[Source ${index + 1}: Document ${chunk.documentId.slice(0, 8)} (Chunk #${chunk.chunkIndex + 1})]`;
-                return `${label}\n${chunk.content.trim()}`;
-            })
-            .join("\n\n---\n\n");
-
-        sources = chunks.map((chunk) => ({
-            documentId: chunk.documentId,
-            fileName: chunk.fileName || undefined,
-            chunkIndex: chunk.chunkIndex,
-            similarity: chunk.similarity,
-        }));
-
         answer = await generateAnswerStream({
             question,
             context,
