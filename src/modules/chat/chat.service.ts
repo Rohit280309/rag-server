@@ -186,6 +186,11 @@ export const deleteChatService = async (chatId: string, userId: string) => {
     return { success: true };
 };
 
+const stripSourceCitations = (text: string): string =>
+    text
+        .replace(/\s*\[Source\s+\d+(?:\s*,\s*(?:Source\s+)?\d+)*\]/gi, "")
+        .trim();
+
 const retrieveRerankedContext = async (
     searchQuery: string,
     userId: string,
@@ -201,7 +206,7 @@ const retrieveRerankedContext = async (
             context: "",
             sources: exactHit.sources,
             emptyReason: null,
-            cachedAnswer: exactHit.answer,
+            cachedAnswer: stripSourceCitations(exactHit.answer),
         };
     }
 
@@ -214,7 +219,7 @@ const retrieveRerankedContext = async (
             context: "",
             sources: semanticHit.sources,
             emptyReason: null,
-            cachedAnswer: semanticHit.answer,
+            cachedAnswer: stripSourceCitations(semanticHit.answer),
         };
     }
 
@@ -240,10 +245,10 @@ const retrieveRerankedContext = async (
     const chunks = await rerankChunks(searchQuery, candidateChunks, RERANK_TOP_K);
 
     const context = chunks
-        .map((chunk, index) => {
+        .map((chunk) => {
             const label = chunk.fileName
-                ? `[Source ${index + 1}: ${chunk.fileName} (Chunk #${chunk.chunkIndex + 1})]`
-                : `[Source ${index + 1}: Document ${chunk.documentId.slice(0, 8)} (Chunk #${chunk.chunkIndex + 1})]`;
+                ? `Document: ${chunk.fileName}`
+                : `Document: ${chunk.documentId.slice(0, 8)}`;
             return `${label}\n${chunk.content.trim()}`;
         })
         .join("\n\n---\n\n");
@@ -409,9 +414,9 @@ Instructions:
    - When calculating durations for items marked as "Present", "Currently", "Ongoing", or "Active", compute the elapsed time up to the Current System Date (${currentDate}).
    - When asked for total experience or duration, sum the individual periods accurately and present the total clearly in years and months (e.g., "X years and Y months"). Provide a concise 1-2 bullet breakdown showing how each period contributes to the total.
 
-3. Grounding & Citations:
+3. Grounding:
    - Ground all statements strictly in the provided excerpts. Connect implied concepts, synonyms, or role titles flexibly.
-   - Attribute facts to their sources (e.g., "[Source 1]" or by file name).
+   - Do NOT include inline source tags or bracketed citations such as "[Source 1]" or "[Source 2]" in your answer.
    - Only state that information is unavailable if the excerpts contain zero relevant data.
 
 4. Formatting:
@@ -437,7 +442,7 @@ export const generateAnswer = async ({
         contents: prompt,
     });
 
-    const answer = response.text?.trim();
+    const answer = response.text ? stripSourceCitations(response.text) : undefined;
 
     if (!answer) {
         throw new Error("Gemini returned an empty answer");
@@ -475,7 +480,7 @@ export const generateAnswerStream = async ({
         }
     }
 
-    return fullAnswer.trim();
+    return stripSourceCitations(fullAnswer);
 };
 
 export const chatAnswerStreamService = async (
