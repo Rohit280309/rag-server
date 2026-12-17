@@ -12,74 +12,133 @@ import { Readable } from "stream";
 
 const queueUrl = process.env.SQS_DOCUMENT_INGESTION_URL!;
 
+const isS3NotFoundError = (error: unknown): boolean => {
+    if (!error || typeof error !== "object") return false;
+    const err = error as {
+        name?: string;
+        Code?: string;
+        $metadata?: { httpStatusCode?: number };
+    };
+    return (
+        err.name === "NoSuchKey" ||
+        err.Code === "NoSuchKey" ||
+        err.$metadata?.httpStatusCode === 404
+    );
+};
+
 const processMessage = async (messageBody: string) => {
     try {
-
         const event = JSON.parse(messageBody);
 
-        for (const record of event.Records ?? []) {
-            const bucket = record.s3.bucket.name;
+        if (event.Event === "s3:TestEvent") {
+            logger.info("Skipping S3 test notification event");
+            return;
+        }
 
-            const key = decodeURIComponent(
-                record.s3.object.key.replace(/\+/g, " ")
-            );
+        for (const record of event.Records ?? []) {
+            if (
+                typeof record.eventName === "string" &&
+                record.eventName.startsWith("ObjectRemoved")
+            ) {
+                continue;
+            }
+
+            const rawKey = record?.s3?.object?.key;
+            if (!rawKey) {
+                logger.warn("Skipping SQS record without S3 object key");
+                continue;
+            }
+
+            const key = decodeURIComponent(rawKey.replace(/\+/g, " "));
             const parts = key.split("/");
-            const tenantId = parts[0];
             const documentId = parts[1];
+
+            if (!documentId) {
+                logger.warn(`Skipping S3 key with unexpected format: ${key}`);
+                continue;
+            }
 
             const document = await prisma.document.findUnique({
                 where: {
-                    id: documentId!,
+                    id: documentId,
                 },
             });
 
-            if (!document) {
-                throw new Error(`Document not found: ${documentId}`);
+            if (!document || document.deletedAt !== null) {
+                logger.info(
+                    `Skipping ingestion for missing or deleted document: ${documentId}`
+                );
+                continue;
             }
 
             await prisma.document.update({
                 where: {
-                    id: documentId!,
+                    id: document.id,
                 },
                 data: {
                     status: "PROCESSING",
                 },
             });
 
-            const response = await s3Client.send(
-                new GetObjectCommand({
-                    Bucket: document.s3Bucket,
-                    Key: document.s3Key,
-                })
-            );
+            let response;
+            try {
+                response = await s3Client.send(
+                    new GetObjectCommand({
+                        Bucket: document.s3Bucket,
+                        Key: document.s3Key,
+                    })
+                );
+            } catch (s3Err) {
+                if (isS3NotFoundError(s3Err)) {
+                    logger.warn(
+                        `S3 object not found for document ${document.id} (${document.s3Key}); marking FAILED and acknowledging SQS message`
+                    );
+                    await prisma.document.updateMany({
+                        where: {
+                            id: document.id,
+                            deletedAt: null,
+                        },
+                        data: {
+                            status: "FAILED",
+                        },
+                    });
+                    continue;
+                }
+                throw s3Err;
+            }
 
             if (!response.Body) {
                 throw new Error("S3 object has no body");
             }
 
-            await ingestDocument({
-                documentId: document.id,
-                fileName: document.fileName,
-                mimeType: document.mimeType,
-                tenantId: document.tenantId,
-                stream: Readable.from(
-                    response.Body as AsyncIterable<Uint8Array>
-                ),
-            });
-
-            // Later:
-            // 1. Find Document
-            // 2. Download from S3
-            // 3. Calculate hash
-            // 4. Parse
-            // 5. Chunk
-            // 6. Generate embeddings
+            try {
+                await ingestDocument({
+                    documentId: document.id,
+                    fileName: document.fileName,
+                    mimeType: document.mimeType,
+                    tenantId: document.tenantId,
+                    stream: Readable.from(
+                        response.Body as AsyncIterable<Uint8Array>
+                    ),
+                });
+            } catch (ingestErr) {
+                await prisma.document.updateMany({
+                    where: {
+                        id: document.id,
+                        deletedAt: null,
+                    },
+                    data: {
+                        status: "FAILED",
+                    },
+                });
+                throw ingestErr;
+            }
         }
     } catch (error) {
         logger.error("Error processing:", error);
         throw error;
     }
-}
+};
 
 async function startWorker() {
     console.log("🚀 Document worker started");

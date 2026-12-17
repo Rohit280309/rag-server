@@ -29,8 +29,8 @@ export const getChatDetailsController = asyncHandler(
 
 export const createChatController = asyncHandler(
     async (req: Request, res: Response) => {
-        const { title, documentId } = req.body;
-        const chat = await createChatService(req.user.id, title, documentId);
+        const { title, documentId, documentIds } = req.body;
+        const chat = await createChatService(req.user.id, title, documentId, documentIds);
         res.status(201).json(new ApiResponse(true, "Chat created successfully", chat));
     }
 );
@@ -63,15 +63,22 @@ export const deleteChatController = asyncHandler(
 
 export const chatAnswerController = asyncHandler(
     async (req: Request, res: Response) => {
-        const { question, chatId, documentId, timeZone } = req.body;
+        const { question, chatId, documentId, documentIds, timeZone } = req.body;
         const userTimeZone = (req.headers["x-user-timezone"] as string) || timeZone;
-        const result = await chatAnswerService(question, req.user, chatId, documentId, userTimeZone);
+        const result = await chatAnswerService(
+            question,
+            req.user,
+            chatId,
+            documentId,
+            userTimeZone,
+            documentIds
+        );
         res.status(200).json(new ApiResponse(true, "Answer generated successfully", result));
     }
 );
 
 export const chatAnswerStreamController = async (req: Request, res: Response) => {
-    const { question, chatId, documentId, timeZone } = req.body;
+    const { question, chatId, documentId, documentIds, timeZone } = req.body;
     const userTimeZone = (req.headers["x-user-timezone"] as string) || timeZone;
 
     res.setHeader("Content-Type", "text/event-stream");
@@ -92,7 +99,8 @@ export const chatAnswerStreamController = async (req: Request, res: Response) =>
             (meta) => {
                 res.write(`data: ${JSON.stringify({ type: "meta", ...meta })}\n\n`);
             },
-            userTimeZone
+            userTimeZone,
+            documentIds
         );
         if (result?.sources && result.sources.length > 0) {
             res.write(`data: ${JSON.stringify({ type: "sources", sources: result.sources })}\n\n`);

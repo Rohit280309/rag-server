@@ -13,6 +13,8 @@ import {
     findUserChats,
     findChatById,
     createChat,
+    findOwnedDocumentIds,
+    attachDocumentsToChat,
     attachDocumentToChat,
     detachDocumentFromChat,
     deleteChat,
@@ -131,14 +133,71 @@ export const getChatDetailsService = async (chatId: string, userId: string) => {
     return serializeChat(chat);
 };
 
+const mergeRequestedDocumentIds = (
+    documentId?: string | undefined,
+    documentIds?: string[] | undefined
+): string[] => {
+    const merged = [...(documentIds ?? [])];
+    if (documentId) {
+        merged.push(documentId);
+    }
+    return Array.from(new Set(merged));
+};
+
+const attachMissingDocuments = async (
+    chat: any,
+    userId: string,
+    requestedDocIds: string[]
+) => {
+    if (requestedDocIds.length === 0) return chat;
+
+    const alreadyAttached = new Set<string>(
+        (chat.documents || []).map((d: any) => d.documentId)
+    );
+    const candidates = requestedDocIds.filter((id) => !alreadyAttached.has(id));
+    if (candidates.length === 0) return chat;
+
+    const ownedIds = await findOwnedDocumentIds(candidates, userId);
+    if (ownedIds.length === 0) return chat;
+
+    await attachDocumentsToChat(chat.id, ownedIds);
+    return (await findChatById(chat.id, userId)) || chat;
+};
+
+const resolveAndPrepareChat = async (
+    userId: string,
+    question: string,
+    chatId?: string | undefined,
+    documentId?: string | undefined,
+    documentIds?: string[] | undefined
+) => {
+    let currentChat: any = null;
+
+    if (chatId) {
+        currentChat = await findChatById(chatId, userId);
+    }
+
+    if (!currentChat) {
+        const defaultTitle =
+            question.length > 40 ? `${question.slice(0, 37)}...` : question;
+        currentChat = await createChat(userId, defaultTitle);
+    }
+
+    const requestedDocIds = mergeRequestedDocumentIds(documentId, documentIds);
+    return attachMissingDocuments(currentChat, userId, requestedDocIds);
+};
+
 export const createChatService = async (
     userId: string,
     title?: string,
-    documentId?: string
+    documentId?: string,
+    documentIds?: string[]
 ) => {
     const chat = await createChat(userId, title);
-    if (documentId) {
-        await attachDocumentToChat(chat.id, documentId);
+    const requestedDocIds = mergeRequestedDocumentIds(documentId, documentIds);
+    if (requestedDocIds.length > 0) {
+        const ownedIds = await findOwnedDocumentIds(requestedDocIds, userId);
+        await attachDocumentsToChat(chat.id, ownedIds);
     }
     const fullChat = await findChatById(chat.id, userId);
     return serializeChat(fullChat || chat);
@@ -152,6 +211,10 @@ export const attachDocumentService = async (
     const chat = await findChatById(chatId, userId);
     if (!chat) {
         throw new Error("Chat not found");
+    }
+    const ownedIds = await findOwnedDocumentIds([documentId], userId);
+    if (ownedIds.length === 0) {
+        throw new Error("Document not found");
     }
     const result = await attachDocumentToChat(chatId, documentId);
     return {
@@ -268,29 +331,16 @@ export const chatAnswerService = async (
     user: User,
     chatId?: string | undefined,
     documentId?: string | undefined,
-    timeZone?: string | undefined
+    timeZone?: string | undefined,
+    documentIds?: string[] | undefined
 ) => {
-    let currentChat: any = null;
-
-    if (chatId) {
-        currentChat = await findChatById(chatId, user.id);
-    }
-
-    if (!currentChat) {
-        const defaultTitle =
-            question.length > 40 ? `${question.slice(0, 37)}...` : question;
-        currentChat = await createChat(user.id, defaultTitle);
-    }
-
-    if (documentId) {
-        const alreadyAttached = currentChat.documents?.some(
-            (d: any) => d.documentId === documentId
-        );
-        if (!alreadyAttached) {
-            await attachDocumentToChat(currentChat.id, documentId);
-            currentChat = await findChatById(currentChat.id, user.id);
-        }
-    }
+    const currentChat = await resolveAndPrepareChat(
+        user.id,
+        question,
+        chatId,
+        documentId,
+        documentIds
+    );
 
     // Rewrite follow-up question into standalone search query if previous conversation history exists
     const previousMessages = currentChat.messages || [];
@@ -490,29 +540,16 @@ export const chatAnswerStreamService = async (
     documentId: string | undefined,
     onChunk: (text: string) => void,
     onMeta: (meta: any) => void,
-    timeZone?: string | undefined
+    timeZone?: string | undefined,
+    documentIds?: string[] | undefined
 ) => {
-    let currentChat: any = null;
-
-    if (chatId) {
-        currentChat = await findChatById(chatId, user.id);
-    }
-
-    if (!currentChat) {
-        const defaultTitle =
-            question.length > 40 ? `${question.slice(0, 37)}...` : question;
-        currentChat = await createChat(user.id, defaultTitle);
-    }
-
-    if (documentId) {
-        const alreadyAttached = currentChat.documents?.some(
-            (d: any) => d.documentId === documentId
-        );
-        if (!alreadyAttached) {
-            await attachDocumentToChat(currentChat.id, documentId);
-            currentChat = await findChatById(currentChat.id, user.id);
-        }
-    }
+    const currentChat = await resolveAndPrepareChat(
+        user.id,
+        question,
+        chatId,
+        documentId,
+        documentIds
+    );
 
     // Rewrite follow-up question into standalone search query if previous conversation history exists
     const previousMessages = currentChat.messages || [];

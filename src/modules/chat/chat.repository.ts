@@ -79,6 +79,36 @@ export const createChat = async (userId: string, title?: string) => {
     });
 };
 
+export const findOwnedDocumentIds = async (
+    documentIds: string[],
+    tenantId: string
+): Promise<string[]> => {
+    if (documentIds.length === 0) return [];
+    const docs = await prisma.document.findMany({
+        where: {
+            id: { in: documentIds },
+            tenantId,
+            deletedAt: null,
+        },
+        select: { id: true },
+    });
+    return docs.map((d) => d.id);
+};
+
+export const attachDocumentsToChat = async (
+    chatId: string,
+    documentIds: string[]
+) => {
+    if (documentIds.length === 0) return { count: 0 };
+    return prisma.chatDocument.createMany({
+        data: documentIds.map((documentId) => ({
+            chatId,
+            documentId,
+        })),
+        skipDuplicates: true,
+    });
+};
+
 export const attachDocumentToChat = async (chatId: string, documentId: string) => {
     return prisma.chatDocument.upsert({
         where: {
