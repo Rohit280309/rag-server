@@ -3,6 +3,8 @@ import { geminiClient } from "../config/gemini.js";
 import { logger } from "../config/logger.js";
 import { saveEmbeddings } from "./vector.service.js";
 import { invalidateDocumentCache } from "./semanticCache.service.js";
+import { estimateTokens, recordTokenUsage } from "./usage.service.js";
+import { TokenOperation } from "../generated/prisma/index.js";
 
 const EMBEDDING_MODEL = "gemini-embedding-001";
 const EMBEDDING_DIMENSION = 768;
@@ -26,12 +28,12 @@ export interface EmbeddingInput {
     text: string;
 }
 
-export const generateEmbeddings = async (
+const generateEmbeddingsWithUsage = async (
     inputs: EmbeddingInput[],
     options: EmbeddingOptions | EmbeddingTaskType = "RETRIEVAL_DOCUMENT"
-): Promise<number[][]> => {
+): Promise<{ embeddings: number[][]; tokenCount: number }> => {
     if (inputs.length === 0) {
-        return [];
+        return { embeddings: [], tokenCount: 0 };
     }
 
     const taskType: EmbeddingTaskType =
@@ -113,22 +115,68 @@ export const generateEmbeddings = async (
         }
     }
 
+    return {
+        embeddings,
+        tokenCount: countEmbeddingBatchTokens(inputs, response),
+    };
+};
+
+export const generateEmbeddings = async (
+    inputs: EmbeddingInput[],
+    options: EmbeddingOptions | EmbeddingTaskType = "RETRIEVAL_DOCUMENT"
+): Promise<number[][]> => {
+    const { embeddings } = await generateEmbeddingsWithUsage(inputs, options);
     return embeddings;
 };
+
+const countEmbeddingBatchTokens = (
+    inputs: EmbeddingInput[],
+    response: any
+): number => {
+    const statsTokens = (response?.embeddings ?? []).reduce(
+        (sum: number, item: any) =>
+            sum + (typeof item?.statistics?.tokenCount === "number" ? item.statistics.tokenCount : 0),
+        0
+    );
+    if (statsTokens > 0) {
+        return statsTokens;
+    }
+    return inputs.reduce((sum, input) => sum + estimateTokens(input.text), 0);
+};
+
+export interface QueryEmbeddingUsageContext {
+    userId?: string | undefined;
+    chatId?: string | undefined;
+}
 
 /**
  * Generates an embedding for a user query using taskType = "RETRIEVAL_QUERY".
  */
 export const generateQueryEmbedding = async (
-    query: string
+    query: string,
+    usageContext?: QueryEmbeddingUsageContext
 ): Promise<number[]> => {
-    const [embedding] = await generateEmbeddings(
+    const { embeddings, tokenCount } = await generateEmbeddingsWithUsage(
         [{ text: query }],
         "RETRIEVAL_QUERY"
     );
+    const embedding = embeddings[0];
 
     if (!embedding) {
         throw new Error("Failed to generate query embedding");
+    }
+
+    if (usageContext?.userId) {
+        void recordTokenUsage({
+            userId: usageContext.userId,
+            chatId: usageContext.chatId,
+            operation: TokenOperation.EMBED_QUERY,
+            model: EMBEDDING_MODEL,
+            usage: {
+                promptTokens: tokenCount,
+                totalTokens: tokenCount,
+            },
+        });
     }
 
     return embedding;
@@ -142,11 +190,14 @@ export const processDocumentEmbeddings = async (
     documentId: string
 ): Promise<{ totalChunks: number; embeddedChunks: number }> => {
     // 1. Mark document embeddingStatus as PROCESSING and reset any previously FAILED chunks
-    await prisma.document.update({
+    const docMeta = await prisma.document.update({
         where: { id: documentId },
         data: {
             status: "EMBEDDING",
             embeddingStatus: "PROCESSING",
+        },
+        select: {
+            tenantId: true,
         },
     });
 
@@ -195,9 +246,10 @@ export const processDocumentEmbeddings = async (
             });
 
             try {
+                const batchInputs = pendingChunks.map((chunk) => ({ text: chunk.content }));
                 // 4. Gemini batch embedding with RETRIEVAL_DOCUMENT taskType (with auto-retry on 429)
-                const embeddings = await generateEmbeddings(
-                    pendingChunks.map((chunk) => ({ text: chunk.content })),
+                const { embeddings, tokenCount: batchTokens } = await generateEmbeddingsWithUsage(
+                    batchInputs,
                     "RETRIEVAL_DOCUMENT"
                 );
 
@@ -208,6 +260,17 @@ export const processDocumentEmbeddings = async (
                         embedding: embeddings[index]!,
                     }))
                 );
+
+                void recordTokenUsage({
+                    userId: docMeta.tenantId,
+                    documentId,
+                    operation: TokenOperation.EMBED_DOCUMENT,
+                    model: EMBEDDING_MODEL,
+                    usage: {
+                        promptTokens: batchTokens,
+                        totalTokens: batchTokens,
+                    },
+                });
 
                 embeddedCount += pendingChunks.length;
                 await sleep(500); // Polite pause between batches to smooth out token rate limits

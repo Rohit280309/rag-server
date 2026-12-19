@@ -1,6 +1,10 @@
 import { geminiClient } from "../../config/gemini.js";
 import { logger } from "../../config/logger.js";
-import type { User } from "../../generated/prisma/index.js";
+import {
+    CacheHitType,
+    TokenOperation,
+    type User,
+} from "../../generated/prisma/index.js";
 import { generateQueryEmbedding } from "../../services/embedding.service.js";
 import { searchHybridChunks } from "../../services/vector.service.js";
 import { rerankChunks } from "../../services/rerank.service.js";
@@ -9,6 +13,12 @@ import {
     lookupSemanticCache,
     storeSemanticCache,
 } from "../../services/semanticCache.service.js";
+import {
+    extractGeminiUsage,
+    recordTokenUsage,
+    type GeminiUsageMetadataLike,
+    type UsageCounts,
+} from "../../services/usage.service.js";
 import {
     findUserChats,
     findChatById,
@@ -42,6 +52,7 @@ interface RetrievedContextResult {
     }>;
     emptyReason: string | null;
     cachedAnswer?: string | undefined;
+    cacheHit?: CacheHitType | undefined;
     questionEmbedding?: number[] | undefined;
 }
 
@@ -51,7 +62,8 @@ interface RetrievedContextResult {
  */
 export const rewriteFollowUpQuery = async (
     question: string,
-    history?: Array<{ role: string; content: string }> | undefined
+    history?: Array<{ role: string; content: string }> | undefined,
+    usageContext?: { userId: string; chatId?: string | undefined }
 ): Promise<string> => {
     // If it's the first turn or no history exists, skip rewriting to avoid extra latency
     if (!history || history.length === 0) {
@@ -90,6 +102,16 @@ Standalone Search Query:`;
                 maxOutputTokens: 100,
             },
         });
+
+        if (usageContext?.userId) {
+            void recordTokenUsage({
+                userId: usageContext.userId,
+                chatId: usageContext.chatId,
+                operation: TokenOperation.QUERY_REWRITE,
+                model: GENERATION_MODEL,
+                usage: extractGeminiUsage(response.usageMetadata),
+            });
+        }
 
         const rewritten = response.text?.trim();
         if (rewritten && rewritten !== question) {
@@ -258,7 +280,8 @@ const retrieveRerankedContext = async (
     searchQuery: string,
     userId: string,
     attachedDocIds: string[],
-    timeZone?: string | undefined
+    timeZone?: string | undefined,
+    chatId?: string | undefined
 ): Promise<RetrievedContextResult> => {
     const cacheScope = { tenantId: userId, attachedDocIds, timeZone };
 
@@ -270,10 +293,14 @@ const retrieveRerankedContext = async (
             sources: exactHit.sources,
             emptyReason: null,
             cachedAnswer: stripSourceCitations(exactHit.answer),
+            cacheHit: CacheHitType.EXACT,
         };
     }
 
-    const questionEmbedding = await generateQueryEmbedding(searchQuery);
+    const questionEmbedding = await generateQueryEmbedding(searchQuery, {
+        userId,
+        chatId,
+    });
 
     // Tier 2: Semantic vector similarity cache lookup via Redis 8 HNSW
     const semanticHit = await lookupSemanticCache(searchQuery, questionEmbedding, cacheScope);
@@ -283,6 +310,7 @@ const retrieveRerankedContext = async (
             sources: semanticHit.sources,
             emptyReason: null,
             cachedAnswer: stripSourceCitations(semanticHit.answer),
+            cacheHit: CacheHitType.SEMANTIC,
         };
     }
 
@@ -323,7 +351,43 @@ const retrieveRerankedContext = async (
         similarity: chunk.similarity,
     }));
 
-    return { context, sources, emptyReason: null, questionEmbedding };
+    return {
+        context,
+        sources,
+        emptyReason: null,
+        cacheHit: CacheHitType.MISS,
+        questionEmbedding,
+    };
+};
+
+const recordChatGenerationUsage = (params: {
+    userId: string;
+    chatId: string;
+    messageId: string;
+    cachedAnswer?: string | undefined;
+    cacheHit?: CacheHitType | undefined;
+    generationUsage?: UsageCounts | undefined;
+}) => {
+    if (params.cachedAnswer && params.cacheHit) {
+        void recordTokenUsage({
+            userId: params.userId,
+            chatId: params.chatId,
+            messageId: params.messageId,
+            operation: TokenOperation.CHAT_GENERATION,
+            model: GENERATION_MODEL,
+            cacheHit: params.cacheHit,
+        });
+    } else if (params.generationUsage) {
+        void recordTokenUsage({
+            userId: params.userId,
+            chatId: params.chatId,
+            messageId: params.messageId,
+            operation: TokenOperation.CHAT_GENERATION,
+            model: GENERATION_MODEL,
+            cacheHit: CacheHitType.MISS,
+            usage: params.generationUsage,
+        });
+    }
 };
 
 export const chatAnswerService = async (
@@ -344,7 +408,10 @@ export const chatAnswerService = async (
 
     // Rewrite follow-up question into standalone search query if previous conversation history exists
     const previousMessages = currentChat.messages || [];
-    const searchQuery = await rewriteFollowUpQuery(question, previousMessages);
+    const searchQuery = await rewriteFollowUpQuery(question, previousMessages, {
+        userId: user.id,
+        chatId: currentChat.id,
+    });
 
     // Save user message
     const userMessage = await createMessage(currentChat.id, "user", question);
@@ -362,10 +429,17 @@ export const chatAnswerService = async (
 
     // Scope search to documents attached to this chat if any exist, check semantic cache, then rerank top candidates
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
-    const { context, sources, emptyReason, cachedAnswer, questionEmbedding } =
-        await retrieveRerankedContext(searchQuery, user.id, attachedDocIds, timeZone);
+    const { context, sources, emptyReason, cachedAnswer, cacheHit, questionEmbedding } =
+        await retrieveRerankedContext(
+            searchQuery,
+            user.id,
+            attachedDocIds,
+            timeZone,
+            currentChat.id
+        );
 
     let answer = "";
+    let generationUsage: UsageCounts | undefined;
     if (cachedAnswer) {
         answer = cachedAnswer;
     } else if (emptyReason) {
@@ -376,6 +450,9 @@ export const chatAnswerService = async (
             context,
             history: currentChat.messages,
             timeZone,
+            onUsage: (usage) => {
+                generationUsage = usage;
+            },
         });
 
         if (questionEmbedding) {
@@ -398,6 +475,15 @@ export const chatAnswerService = async (
         answer,
         sources
     );
+
+    recordChatGenerationUsage({
+        userId: user.id,
+        chatId: currentChat.id,
+        messageId: assistantMessage.id,
+        cachedAnswer,
+        cacheHit,
+        generationUsage,
+    });
 
     return {
         chatId: currentChat.id,
@@ -481,9 +567,11 @@ export const generateAnswer = async ({
     context,
     history,
     timeZone,
+    onUsage,
 }: GenerateAnswerInput & {
     history?: Array<{ role: string; content: string }> | undefined;
     timeZone?: string | undefined;
+    onUsage?: ((usage: UsageCounts) => void) | undefined;
 }): Promise<string> => {
     const prompt = buildAugmentedPrompt(question, context, history, timeZone);
 
@@ -491,6 +579,8 @@ export const generateAnswer = async ({
         model: GENERATION_MODEL,
         contents: prompt,
     });
+
+    onUsage?.(extractGeminiUsage(response.usageMetadata));
 
     const answer = response.text ? stripSourceCitations(response.text) : undefined;
 
@@ -507,12 +597,14 @@ export const generateAnswerStream = async ({
     history,
     onChunk,
     timeZone,
+    onUsage,
 }: {
     question: string;
     context: string;
     history?: Array<{ role: string; content: string }> | undefined;
     onChunk: (text: string) => void;
     timeZone?: string | undefined;
+    onUsage?: ((usage: UsageCounts) => void) | undefined;
 }): Promise<string> => {
     const prompt = buildAugmentedPrompt(question, context, history, timeZone);
 
@@ -522,13 +614,19 @@ export const generateAnswerStream = async ({
     });
 
     let fullAnswer = "";
+    let latestUsage: GeminiUsageMetadataLike | undefined;
     for await (const chunk of responseStream) {
+        if (chunk.usageMetadata) {
+            latestUsage = chunk.usageMetadata;
+        }
         const text = chunk.text;
         if (text) {
             fullAnswer += text;
             onChunk(text);
         }
     }
+
+    onUsage?.(extractGeminiUsage(latestUsage));
 
     return stripSourceCitations(fullAnswer);
 };
@@ -553,7 +651,10 @@ export const chatAnswerStreamService = async (
 
     // Rewrite follow-up question into standalone search query if previous conversation history exists
     const previousMessages = currentChat.messages || [];
-    const searchQuery = await rewriteFollowUpQuery(question, previousMessages);
+    const searchQuery = await rewriteFollowUpQuery(question, previousMessages, {
+        userId: user.id,
+        chatId: currentChat.id,
+    });
 
     // Save user message
     const userMessage = await createMessage(currentChat.id, "user", question);
@@ -577,10 +678,17 @@ export const chatAnswerStreamService = async (
 
     // Scope hybrid search with RRF to attached documents, check semantic cache, then rerank top candidates
     const attachedDocIds = currentChat.documents?.map((d: any) => d.documentId) || [];
-    const { context, sources, emptyReason, cachedAnswer, questionEmbedding } =
-        await retrieveRerankedContext(searchQuery, user.id, attachedDocIds, timeZone);
+    const { context, sources, emptyReason, cachedAnswer, cacheHit, questionEmbedding } =
+        await retrieveRerankedContext(
+            searchQuery,
+            user.id,
+            attachedDocIds,
+            timeZone,
+            currentChat.id
+        );
 
     let answer = "";
+    let generationUsage: UsageCounts | undefined;
 
     if (cachedAnswer) {
         answer = cachedAnswer;
@@ -595,6 +703,9 @@ export const chatAnswerStreamService = async (
             history: currentChat.messages,
             onChunk,
             timeZone,
+            onUsage: (usage) => {
+                generationUsage = usage;
+            },
         });
 
         if (questionEmbedding) {
@@ -617,6 +728,15 @@ export const chatAnswerStreamService = async (
         answer,
         sources
     );
+
+    recordChatGenerationUsage({
+        userId: user.id,
+        chatId: currentChat.id,
+        messageId: assistantMessage.id,
+        cachedAnswer,
+        cacheHit,
+        generationUsage,
+    });
 
     return {
         chatId: currentChat.id,

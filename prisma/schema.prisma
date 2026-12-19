@@ -20,7 +20,8 @@ model User {
   updatedAt   DateTime  @updatedAt
   deletedAt   DateTime?
 
-  chats Chat[]
+  chats          Chat[]
+  tokenUsageLogs TokenUsageLog[]
 }
 
 model Document {
@@ -123,4 +124,42 @@ enum DocumentEmbeddingStatus {
   PROCESSING
   COMPLETED
   FAILED
+}
+
+enum TokenOperation {
+  EMBED_DOCUMENT
+  EMBED_QUERY
+  QUERY_REWRITE
+  CHAT_GENERATION
+}
+
+enum CacheHitType {
+  MISS
+  EXACT
+  SEMANTIC
+}
+
+model TokenUsageLog {
+  id               String         @id @default(uuid())
+  userId           String
+  chatId           String?
+  documentId       String?
+  messageId        String?
+  operation        TokenOperation
+  model            String
+  promptTokens     Int            @default(0)
+  candidatesTokens Int            @default(0)
+  thoughtsTokens   Int            @default(0)
+  cachedTokens     Int            @default(0)
+  totalTokens      Int            @default(0)
+  cacheHit         CacheHitType   @default(MISS)
+  estimatedCostUsd Decimal        @default(0) @db.Decimal(10, 6)
+  createdAt        DateTime       @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([userId, operation, createdAt])
+  @@index([chatId])
+  @@index([documentId])
 }
