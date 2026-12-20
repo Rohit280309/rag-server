@@ -6,7 +6,11 @@ import {
     type User,
 } from "../../generated/prisma/index.js";
 import { generateQueryEmbedding } from "../../services/embedding.service.js";
-import { searchHybridChunks } from "../../services/vector.service.js";
+import {
+    expandNeighborChunks,
+    searchHybridChunks,
+    type RetrievedChunk,
+} from "../../services/vector.service.js";
 import { rerankChunks } from "../../services/rerank.service.js";
 import {
     lookupExactCache,
@@ -34,8 +38,8 @@ import {
 
 const GENERATION_MODEL = "gemini-2.5-flash";
 
-const HYBRID_CANDIDATE_LIMIT = 20;
-const RERANK_TOP_K = 5;
+const HYBRID_CANDIDATE_LIMIT = 25;
+const RERANK_TOP_K = 8;
 
 interface GenerateAnswerInput {
     question: string;
@@ -276,6 +280,32 @@ const stripSourceCitations = (text: string): string =>
         .replace(/\s*\[Source\s+\d+(?:\s*,\s*(?:Source\s+)?\d+)*\]/gi, "")
         .trim();
 
+const formatContextBlocks = (chunks: RetrievedChunk[]): string => {
+    const contextBlocks: string[] = [];
+    let lastChunk: RetrievedChunk | undefined;
+
+    for (const chunk of chunks) {
+        const label = chunk.fileName
+            ? `Document: ${chunk.fileName}`
+            : `Document: ${chunk.documentId.slice(0, 8)}`;
+
+        if (
+            lastChunk &&
+            lastChunk.documentId === chunk.documentId &&
+            chunk.chunkIndex === lastChunk.chunkIndex + 1 &&
+            contextBlocks.length > 0
+        ) {
+            contextBlocks[contextBlocks.length - 1] =
+                `${contextBlocks[contextBlocks.length - 1]}\n${chunk.content.trim()}`;
+        } else {
+            contextBlocks.push(`${label}\n${chunk.content.trim()}`);
+        }
+        lastChunk = chunk;
+    }
+
+    return contextBlocks.join("\n\n---\n\n");
+};
+
 const retrieveRerankedContext = async (
     searchQuery: string,
     userId: string,
@@ -334,15 +364,8 @@ const retrieveRerankedContext = async (
     }
 
     const chunks = await rerankChunks(searchQuery, candidateChunks, RERANK_TOP_K);
-
-    const context = chunks
-        .map((chunk) => {
-            const label = chunk.fileName
-                ? `Document: ${chunk.fileName}`
-                : `Document: ${chunk.documentId.slice(0, 8)}`;
-            return `${label}\n${chunk.content.trim()}`;
-        })
-        .join("\n\n---\n\n");
+    const expandedChunks = await expandNeighborChunks(chunks, userId, 1);
+    const context = formatContextBlocks(expandedChunks);
 
     const sources = chunks.map((chunk) => ({
         documentId: chunk.documentId,
@@ -542,20 +565,25 @@ ${question}
 
 Instructions:
 1. Direct Answer First:
-   - Answer the user's specific question directly in the very first sentence.
+   - Answer the user's specific question directly in the very first sentence, including any key qualification (e.g., "Yes, subject to...", "Only if...", or "Partially...").
    - If the user asks for a specific quantity, duration, calculation, status, or fact, state the exact computed result immediately.
-   - Be concise and focused. Do NOT regurgitate the document's entire background, candidate history, or unrelated sections unless the user explicitly asks for a full overview.
+   - Stay focused on what was asked rather than summarizing unrelated sections.
 
-2. Temporal Reasoning & Date Math:
+2. Completeness, Conditions & Exceptions:
+   - Whenever the excerpts state conditions, prerequisites, thresholds, limits, exclusions, or exceptions that affect the answer, explicitly surface both what applies and what is excluded or requires approval/configuration.
+   - When a rule or behavior depends on a baseline, scope, or definition stated in the documents, explicitly specify that baseline.
+
+3. Temporal Reasoning & Date Math:
    - When calculating durations for items marked as "Present", "Currently", "Ongoing", or "Active", compute the elapsed time up to the Current System Date (${currentDate}).
-   - When asked for total experience or duration, sum the individual periods accurately and present the total clearly in years and months (e.g., "X years and Y months"). Provide a concise 1-2 bullet breakdown showing how each period contributes to the total.
+   - When asked for total duration across multiple periods, sum the individual periods accurately and present the total clearly alongside a brief breakdown.
 
-3. Grounding:
-   - Ground all statements strictly in the provided excerpts. Connect implied concepts, synonyms, or role titles flexibly.
+4. Grounding & Assumptions:
+   - Ground all factual claims strictly in the provided excerpts. Connect implied concepts, synonyms, or role titles flexibly.
+   - If answering requires an external calculation or general-knowledge estimate not explicitly written in the excerpts, clearly label it as an external estimate and note any relevant document rules or reference points that govern it.
    - Do NOT include inline source tags or bracketed citations such as "[Source 1]" or "[Source 2]" in your answer.
    - Only state that information is unavailable if the excerpts contain zero relevant data.
 
-4. Formatting:
+5. Formatting:
    - Use clean, readable markdown (bold key metrics, concise bullet points). Avoid repetitive preamble, meta-commentary, or speculative disclaimers.
 
 Answer:

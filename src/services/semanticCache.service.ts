@@ -9,7 +9,62 @@ const DOC_TRACKING_PREFIX = "rag:cache:idx:doc:";
 
 const EMBEDDING_DIMENSION = 768;
 const CACHE_TTL_SECONDS = Number(process.env.SEMANTIC_CACHE_TTL_SECONDS || 60 * 60 * 24); // 24h
-const SIMILARITY_THRESHOLD = Number(process.env.SEMANTIC_CACHE_THRESHOLD || 0.95);
+const SIMILARITY_THRESHOLD = Number(process.env.SEMANTIC_CACHE_THRESHOLD || 0.97);
+
+const QUESTION_STARTERS = new Set([
+    "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+    "does", "do", "did", "is", "are", "was", "were", "can", "could", "will",
+    "would", "should", "may", "might", "if", "according", "please", "explain",
+    "tell", "show", "list", "give", "find", "describe", "summarize", "compare",
+]);
+
+/**
+ * Extracts numbers, identifiers (camelCase/snake_case/kebab-case), and proper nouns
+ * so a semantic cache hit cannot conflate queries with different entities or thresholds.
+ */
+const extractCriticalTokens = (text: string): Set<string> => {
+    const tokens = new Set<string>();
+    const rawWords = text.match(/[A-Za-z0-9_.-]+/g) ?? [];
+
+    for (const word of rawWords) {
+        const cleaned = word.replace(/^[.-]+|[.-]+$/g, "");
+        if (!cleaned) continue;
+
+        const hasDigit = /\d/.test(cleaned);
+        const isIdentifier = /[_-]/.test(cleaned) || /[a-z][A-Z]/.test(cleaned);
+        const isCapitalized = /^[A-Z][a-zA-Z0-9]*$/.test(cleaned);
+
+        if (hasDigit || isIdentifier) {
+            tokens.add(cleaned.toLowerCase());
+        } else if (isCapitalized && !QUESTION_STARTERS.has(cleaned.toLowerCase())) {
+            tokens.add(cleaned.toLowerCase());
+        }
+    }
+
+    return tokens;
+};
+
+const hasMatchingCriticalTokens = (
+    incomingQuery: string,
+    cachedQuery?: string
+): boolean => {
+    if (!cachedQuery) return true;
+    const incomingTokens = extractCriticalTokens(incomingQuery);
+    const cachedTokens = extractCriticalTokens(cachedQuery);
+
+    if (incomingTokens.size === 0 && cachedTokens.size === 0) {
+        return true;
+    }
+    if (incomingTokens.size !== cachedTokens.size) {
+        return false;
+    }
+    for (const token of incomingTokens) {
+        if (!cachedTokens.has(token)) {
+            return false;
+        }
+    }
+    return true;
+};
 
 export interface CachedSource {
     documentId: string;
@@ -294,6 +349,13 @@ export const lookupSemanticCache = async (
 
         const cosineSimilarity = Number((1 - cosineDistance).toFixed(4));
         if (cosineSimilarity < SIMILARITY_THRESHOLD) {
+            return null;
+        }
+
+        if (!hasMatchingCriticalTokens(query, fields.query)) {
+            logger.info(
+                `🛡️ Semantic Cache SKIPPED due to differing entities/numbers (query="${query.slice(0, 50)}" vs "${(fields.query || "").slice(0, 50)}")`
+            );
             return null;
         }
 

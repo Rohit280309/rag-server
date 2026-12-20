@@ -233,4 +233,127 @@ export const searchSimilarChunks = async (
     return results;
 };
 
+/**
+ * Expands top retrieved chunks with adjacent chunks (chunkIndex +/- windowSize)
+ * from the same tenant-owned READY documents so clauses, functions, or tables
+ * split across chunk boundaries remain intact.
+ */
+export const expandNeighborChunks = async (
+    chunks: RetrievedChunk[],
+    tenantId: string,
+    windowSize = 1,
+    maxTotalChars = 16000
+): Promise<RetrievedChunk[]> => {
+    if (chunks.length === 0 || windowSize <= 0) {
+        return chunks;
+    }
+
+    const existingMap = new Map<string, RetrievedChunk>();
+    const docBestRank = new Map<string, number>();
+    const missingPairs: Array<{ documentId: string; chunkIndex: number }> = [];
+    const seenRequested = new Set<string>();
+
+    chunks.forEach((chunk, rank) => {
+        const key = `${chunk.documentId}:${chunk.chunkIndex}`;
+        existingMap.set(key, chunk);
+        seenRequested.add(key);
+
+        if (!docBestRank.has(chunk.documentId)) {
+            docBestRank.set(chunk.documentId, rank);
+        }
+    });
+
+    for (const chunk of chunks) {
+        for (let offset = -windowSize; offset <= windowSize; offset++) {
+            const neighborIndex = chunk.chunkIndex + offset;
+            if (neighborIndex < 0) continue;
+
+            const key = `${chunk.documentId}:${neighborIndex}`;
+            if (seenRequested.has(key)) continue;
+
+            seenRequested.add(key);
+            missingPairs.push({
+                documentId: chunk.documentId,
+                chunkIndex: neighborIndex,
+            });
+        }
+    }
+
+    if (missingPairs.length > 0) {
+        const pairTuples = missingPairs.map(
+            ({ documentId, chunkIndex }) =>
+                Prisma.sql`(${documentId}::text, ${chunkIndex}::integer)`
+        );
+
+        const neighbors = await prisma.$queryRaw<Array<Omit<RetrievedChunk, "similarity">>>`
+            SELECT
+                dc.id,
+                dc."documentId",
+                d."fileName",
+                dc."chunkIndex",
+                dc.content
+            FROM "DocumentChunk" dc
+            JOIN "Document" d ON d.id = dc."documentId"
+            WHERE
+                dc."tenantId" = ${tenantId}
+                AND d."deletedAt" IS NULL
+                AND d.status = 'READY'
+                AND (dc."documentId", dc."chunkIndex") IN (${Prisma.join(pairTuples)})
+        `;
+
+        for (const neighbor of neighbors) {
+            const key = `${neighbor.documentId}:${neighbor.chunkIndex}`;
+            existingMap.set(key, {
+                ...neighbor,
+                similarity: 0,
+            });
+        }
+    }
+
+    // Prioritize all original reranked hits first, then attach available neighbors within maxTotalChars
+    const selectedKeys = new Set<string>();
+    let totalChars = 0;
+
+    for (const chunk of chunks) {
+        const key = `${chunk.documentId}:${chunk.chunkIndex}`;
+        selectedKeys.add(key);
+        totalChars += chunk.content.length;
+    }
+
+    for (const chunk of chunks) {
+        for (let offset = -windowSize; offset <= windowSize; offset++) {
+            if (offset === 0) continue;
+            const neighborIndex = chunk.chunkIndex + offset;
+            if (neighborIndex < 0) continue;
+
+            const key = `${chunk.documentId}:${neighborIndex}`;
+            if (selectedKeys.has(key)) continue;
+
+            const neighbor = existingMap.get(key);
+            if (!neighbor) continue;
+
+            if (totalChars + neighbor.content.length > maxTotalChars) {
+                continue;
+            }
+
+            selectedKeys.add(key);
+            totalChars += neighbor.content.length;
+        }
+    }
+
+    const expanded = Array.from(selectedKeys)
+        .map((key) => existingMap.get(key))
+        .filter((c): c is RetrievedChunk => Boolean(c));
+
+    // Order by document relevance first, then natural sequential chunk order
+    expanded.sort((a, b) => {
+        const rankA = docBestRank.get(a.documentId) ?? Number.MAX_SAFE_INTEGER;
+        const rankB = docBestRank.get(b.documentId) ?? Number.MAX_SAFE_INTEGER;
+        if (rankA !== rankB) return rankA - rankB;
+        return a.chunkIndex - b.chunkIndex;
+    });
+
+    return expanded;
+};
+
 
